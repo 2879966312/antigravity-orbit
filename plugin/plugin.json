@@ -1,7 +1,7 @@
 {
   "name": "antigravity-orbit",
   "displayName": "Orbit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Calm, Fluent-styled conversation workspace for Antigravity: quick summarize & auto-tag, inline rename, pin, archive, and queueable cross-project drag-and-drop.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

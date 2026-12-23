@@ -11,6 +11,7 @@ import {
   rewriteTitleForTargetProject,
 } from '../shared/naming.js';
 import type {
+  AiEngineId,
   OrbitConfig,
   OrbitConversation,
   OrbitProject,
@@ -18,12 +19,22 @@ import type {
   PendingOp,
   TriageProposal,
 } from '../shared/types.js';
-import { resolveLsCredentials, updateConversationLive } from './lsClient.js';
+import {
+  getAiCapabilityStatus,
+  summarizeConversationsWithAi,
+  testAiEngineConnection,
+} from './aiSummarizer.js';
+import {
+  resolveLsCredentials,
+  resolveVerifiedLsCredentials,
+  updateConversationLive,
+} from './lsClient.js';
 import { atomicWriteFile, type GeminiPaths } from './paths.js';
 import { readPbtxtFile, writePbtxtPatch } from './pbtxt.js';
 import { extractSummaryPreviewFromProto } from './protoPatch.js';
 import { applyQueueOffline, undoLastBatchOffline } from './offlineWorker.js';
 import { OrbitStateStore } from './state.js';
+import { extractBoundedTranscriptSnippet } from './transcriptReader.js';
 
 interface SummaryRow {
   conversation_id: string;
@@ -33,6 +44,15 @@ interface SummaryRow {
   last_modified_time?: string;
   project_id?: string;
   raw_summary?: Uint8Array | null;
+}
+
+export interface BatchConvUpdateItem {
+  conversationId: string;
+  title?: string;
+  summary?: string;
+  tags?: string[];
+  pinned?: boolean;
+  archived?: boolean;
 }
 
 export class OrbitService {
@@ -71,7 +91,6 @@ export class OrbitService {
             projectResources?: { resources?: Array<{ folderUri?: string }> };
             sidecar?: unknown;
           };
-          // Skip internal sidecar pseudo-projects unless they hold conversations
           const id = raw.id || path.basename(fileName, '.json');
           const count = countMap.get(id) || 0;
           if (raw.sidecar && count === 0) continue;
@@ -95,6 +114,7 @@ export class OrbitService {
 
   listConversations(): OrbitConversation[] {
     const map = new Map<string, OrbitConversation>();
+    const savedSummaries = this.stateStore.loadSummaries();
     const sources: Array<{ dbPath: string; source: 'antigravity' | 'antigravity-cli' }> = [
       { dbPath: this.paths.summariesDb, source: 'antigravity' },
       { dbPath: this.paths.cliSummariesDb, source: 'antigravity-cli' },
@@ -105,21 +125,25 @@ export class OrbitService {
       let db: DatabaseSync | null = null;
       try {
         db = new DatabaseSync(dbPath, { readOnly: true });
-        const rows = db
-          .prepare(
-            'SELECT conversation_id, title, preview, step_count, last_modified_time, project_id, raw_summary FROM conversation_summaries',
-          )
-          .all() as unknown as SummaryRow[];
-        for (const r of rows) {
+        // Stream rows one-by-one instead of .all() so large BLOBs never spike heap simultaneously
+        const stmt = db.prepare(
+          'SELECT conversation_id, title, preview, step_count, last_modified_time, project_id, raw_summary FROM conversation_summaries',
+        );
+        for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+          const r = row as unknown as SummaryRow;
           if (!r.conversation_id) continue;
           if (map.has(r.conversation_id) && source === 'antigravity-cli') continue;
+
           const annPath = path.join(this.paths.annotationsDir, `${r.conversation_id}.pbtxt`);
           const ann = readPbtxtFile(annPath);
           const title = ann.title || (r.title || '').trim() || r.conversation_id;
-          const rawPreview = r.raw_summary ? extractSummaryPreviewFromProto(r.raw_summary) : '';
-          const summary = cleanSummarySnippet(r.preview || rawPreview || '');
+
+          let summary = savedSummaries[r.conversation_id] || cleanSummarySnippet(r.preview || '');
+          if (!summary && r.raw_summary && r.raw_summary.byteLength <= 32_768) {
+            summary = cleanSummarySnippet(extractSummaryPreviewFromProto(r.raw_summary));
+          }
+
           const stepCount = Number(r.step_count || 0);
-          // Skip 0-step ghost stubs with no title
           if (stepCount === 0 && !ann.title && !(r.title || '').trim()) continue;
 
           const conv: OrbitConversation = {
@@ -156,7 +180,7 @@ export class OrbitService {
 
   getSnapshot(): OrbitSnapshot {
     const config = this.stateStore.loadConfig();
-    const creds = resolveLsCredentials();
+    const creds = resolveLsCredentials(process.env, this.paths.geminiDir);
     const conversations = this.listConversations();
     const projects = this.listProjects(conversations);
     const pendingOps = this.stateStore.loadQueue();
@@ -167,6 +191,7 @@ export class OrbitService {
       config,
       lsConnected: Boolean(creds),
       lsAddress: creds?.baseUrl || null,
+      aiStatus: getAiCapabilityStatus(config),
       projects,
       conversations,
       pendingOps,
@@ -180,44 +205,98 @@ export class OrbitService {
 
   async updateConversationLiveOrQueue(
     conversationId: string,
-    patch: { title?: string; tags?: string[]; pinned?: boolean; archived?: boolean },
+    patch: { title?: string; summary?: string; tags?: string[]; pinned?: boolean; archived?: boolean },
   ): Promise<{ mode: 'live' | 'queued'; snapshot: OrbitSnapshot }> {
-    const creds = resolveLsCredentials();
-    let appliedLive = false;
-    if (creds) {
-      try {
-        appliedLive = await updateConversationLive(conversationId, patch, creds);
-      } catch {
-        appliedLive = false;
-      }
+    const res = await this.batchUpdateConversations([{ conversationId, ...patch }]);
+    return { mode: res.liveCount > 0 ? 'live' : 'queued', snapshot: res.snapshot };
+  }
+
+  async batchUpdateConversations(
+    items: BatchConvUpdateItem[],
+  ): Promise<{ liveCount: number; queuedCount: number; snapshot: OrbitSnapshot }> {
+    if (items.length === 0) {
+      return { liveCount: 0, queuedCount: 0, snapshot: this.getSnapshot() };
     }
 
-    if (appliedLive) {
-      // Also keep local pbtxt aligned when running live
-      const annPath = path.join(this.paths.annotationsDir, `${conversationId}.pbtxt`);
-      if (fs.existsSync(this.paths.annotationsDir)) {
-        try {
-          writePbtxtPatch(annPath, patch);
-        } catch {
-          // ignore
-        }
-      }
-      return { mode: 'live', snapshot: this.getSnapshot() };
+    // Persist any generated 1-line summaries locally right away
+    const summaryUpdates: Record<string, string> = {};
+    for (const it of items) {
+      if (it.summary?.trim()) summaryUpdates[it.conversationId] = it.summary.trim();
+    }
+    this.stateStore.saveSummaries(summaryUpdates);
+
+    const creds = await resolveVerifiedLsCredentials(process.env, this.paths.geminiDir);
+    let liveCount = 0;
+    const queuedItems: BatchConvUpdateItem[] = [];
+
+    // Execute live LS updates in bounded concurrency chunks of 4
+    const chunkSize = 4;
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize);
+      await Promise.all(
+        chunk.map(async (item) => {
+          const patch = {
+            ...(item.title !== undefined ? { title: item.title } : {}),
+            ...(item.tags !== undefined ? { tags: item.tags } : {}),
+            ...(item.pinned !== undefined ? { pinned: item.pinned } : {}),
+            ...(item.archived !== undefined ? { archived: item.archived } : {}),
+          };
+          if (Object.keys(patch).length === 0) {
+            liveCount += 1;
+            return;
+          }
+          let ok = false;
+          if (creds) {
+            try {
+              ok = await updateConversationLive(item.conversationId, patch, creds);
+            } catch {
+              ok = false;
+            }
+          }
+          if (ok) {
+            liveCount += 1;
+            const annPath = path.join(this.paths.annotationsDir, `${item.conversationId}.pbtxt`);
+            if (fs.existsSync(this.paths.annotationsDir)) {
+              try {
+                writePbtxtPatch(annPath, patch);
+              } catch {
+                // ignore
+              }
+            }
+          } else {
+            queuedItems.push(item);
+          }
+        }),
+      );
     }
 
-    // Queue for safe offline application on exit
-    const ops = this.stateStore.loadQueue().filter(
-      (o) => !(o.kind === 'update_annotation' && o.conversationId === conversationId),
-    );
-    ops.push({
-      id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      kind: 'update_annotation',
-      conversationId,
-      ...patch,
-      createdAt: new Date().toISOString(),
-    });
-    this.stateStore.saveQueue(ops);
-    return { mode: 'queued', snapshot: this.getSnapshot() };
+    if (queuedItems.length > 0) {
+      const existing = this.stateStore.loadQueue();
+      const queuedIds = new Set(queuedItems.map((q) => q.conversationId));
+      const filtered = existing.filter(
+        (o) => !(o.kind === 'update_annotation' && queuedIds.has(o.conversationId)),
+      );
+      for (const q of queuedItems) {
+        filtered.push({
+          id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'update_annotation',
+          conversationId: q.conversationId,
+          title: q.title,
+          summary: q.summary,
+          tags: q.tags,
+          pinned: q.pinned,
+          archived: q.archived,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      this.stateStore.saveQueue(filtered);
+    }
+
+    return {
+      liveCount,
+      queuedCount: queuedItems.length,
+      snapshot: this.getSnapshot(),
+    };
   }
 
   savePendingOps(ops: PendingOp[], startWatcher = false, relaunchNow = false): OrbitSnapshot {
@@ -237,7 +316,66 @@ export class OrbitService {
     const targets = conversationIds?.length
       ? convs.filter((c) => conversationIds.includes(c.id))
       : convs.filter((c) => c.needsTriage);
-    return targets.map((c) => analyzeConversationLocally(c, projects, config));
+    return targets.slice(0, 25).map((c) => {
+      const proposal = analyzeConversationLocally(c, projects, config);
+      const excerpt = extractBoundedTranscriptSnippet(this.paths, c.id, c.summary, 200);
+      return {
+        ...proposal,
+        transcriptPreview: excerpt,
+      };
+    });
+  }
+
+  async generateAiTriage(
+    conversationIds?: string[],
+    engineOverride?: AiEngineId,
+  ): Promise<{ engineUsed: 'api' | 'codex' | 'claude'; proposals: TriageProposal[]; remainingCount: number }> {
+    const config = this.stateStore.loadConfig();
+    const convs = this.listConversations();
+    const projects = this.listProjects(convs);
+    const targets = conversationIds?.length
+      ? convs.filter((c) => conversationIds.includes(c.id))
+      : convs.filter((c) => c.needsTriage);
+
+    const res = await summarizeConversationsWithAi({
+      paths: this.paths,
+      conversations: targets,
+      projects,
+      config,
+      engineOverride,
+    });
+    return {
+      ...res,
+      remainingCount: Math.max(0, targets.length - res.proposals.length),
+    };
+  }
+
+  buildAgentHandoffPrompt(conversationIds?: string[]): { prompt: string; count: number } {
+    const config = this.stateStore.loadConfig();
+    const convs = this.listConversations();
+    const targets = (
+      conversationIds?.length
+        ? convs.filter((c) => conversationIds.includes(c.id))
+        : convs.filter((c) => c.needsTriage)
+    ).slice(0, 6);
+
+    const blocks = targets.map((c, idx) => {
+      const excerpt = extractBoundedTranscriptSnippet(this.paths, c.id, c.summary, 700);
+      return `${idx + 1}. id=${c.id} | title="${c.title}"\n   excerpt: ${excerpt || '(empty)'}`;
+    });
+
+    const prompt = [
+      `Please summarize, tag, and normalize titles for these ${targets.length} conversations (naming preset: ${config.namingPreset}, language: ${config.lang}), then immediately call the MCP tool \`orbit_apply_triage\` with your results:`,
+      '',
+      ...blocks,
+    ].join('\n');
+
+    return { prompt, count: targets.length };
+  }
+
+  async testAiConnection(): Promise<{ ok: boolean; message: string }> {
+    const config = this.stateStore.loadConfig();
+    return testAiEngineConnection(config);
   }
 
   computeMovePreviewTitle(conversationId: string, targetProjectName: string): string {
@@ -249,7 +387,12 @@ export class OrbitService {
 
   updateConfig(patch: Partial<OrbitConfig>): OrbitSnapshot {
     const cur = this.stateStore.loadConfig();
-    this.stateStore.saveConfig({ ...cur, ...patch });
+    const next: OrbitConfig = {
+      ...cur,
+      ...patch,
+      aiApi: patch.aiApi ? { ...cur.aiApi, ...patch.aiApi } : cur.aiApi,
+    };
+    this.stateStore.saveConfig(next);
     return this.getSnapshot();
   }
 
@@ -277,7 +420,6 @@ export class OrbitService {
     ];
 
     if (process.platform === 'win32') {
-      // Escape Electron Job Object via explorer.exe launching a static .cmd wrapper
       const cmdPath = path.join(this.stateStore.dataDir, 'orbit-relaunch.cmd');
       const quotedArgs = args.map((a) => `"${a}"`).join(' ');
       const cmdBody = [

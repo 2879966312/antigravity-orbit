@@ -11,6 +11,7 @@ export class OrbitStateStore {
   readonly queuePath: string;
   readonly historyPath: string;
   readonly watcherPidPath: string;
+  readonly summariesPath: string;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir
@@ -20,6 +21,7 @@ export class OrbitStateStore {
     this.queuePath = path.join(this.dataDir, 'pending_ops.json');
     this.historyPath = path.join(this.dataDir, 'undo_history.jsonl');
     this.watcherPidPath = path.join(this.dataDir, 'watcher.pid');
+    this.summariesPath = path.join(this.dataDir, 'summaries.json');
     fs.mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -30,6 +32,10 @@ export class OrbitStateStore {
       return {
         ...structuredClone(DEFAULT_ORBIT_CONFIG),
         ...parsed,
+        aiApi: {
+          ...structuredClone(DEFAULT_ORBIT_CONFIG.aiApi),
+          ...(parsed.aiApi || {}),
+        },
         transitionRules: Array.isArray(parsed.transitionRules)
           ? parsed.transitionRules
           : structuredClone(DEFAULT_ORBIT_CONFIG.transitionRules),
@@ -39,6 +45,31 @@ export class OrbitStateStore {
       };
     } catch {
       return structuredClone(DEFAULT_ORBIT_CONFIG);
+    }
+  }
+
+  loadSummaries(): Record<string, string> {
+    if (!fs.existsSync(this.summariesPath)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.summariesPath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  saveSummaries(updates: Record<string, string>): void {
+    const cur = this.loadSummaries();
+    let changed = false;
+    for (const [id, text] of Object.entries(updates)) {
+      const clean = String(text || '').trim();
+      if (clean && cur[id] !== clean) {
+        cur[id] = clean;
+        changed = true;
+      }
+    }
+    if (changed) {
+      atomicWriteFile(this.summariesPath, JSON.stringify(cur, null, 2));
     }
   }
 

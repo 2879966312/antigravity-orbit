@@ -94,7 +94,7 @@ export function createOrbitServer(opts?: {
   const orbit = new OrbitService(paths, stateStore);
 
   const server = new McpServer(
-    { name: 'antigravity-orbit', version: '1.0.0' },
+    { name: 'antigravity-orbit', version: '1.0.1' },
     { capabilities: { resources: {}, tools: {} } },
   );
 
@@ -166,28 +166,63 @@ export function createOrbitServer(opts?: {
     'orbit_triage_untriaged',
     {
       title: 'Inspect Untriaged Conversations',
-      description: 'List conversations missing tags, summaries, or clean titles alongside local triage suggestions.',
+      description: 'List conversations missing tags, summaries, or clean titles alongside bounded transcript excerpts.',
       inputSchema: {
-        limit: z.number().int().min(1).max(100).optional(),
+        limit: z.number().int().min(1).max(30).optional(),
       },
       _meta: { ui: { resourceUri: APP_URI } },
     },
     async (args) => {
-      const proposals = orbit.generateLocalTriage().slice(0, args?.limit ?? 30);
+      const proposals = orbit.generateLocalTriage().slice(0, args?.limit ?? 15);
       return {
         content: [
           {
             type: 'text',
             text: proposals.length
-              ? `Found ${proposals.length} untriaged conversation(s) ready for summarizing and tagging.`
+              ? `Found ${proposals.length} untriaged conversation(s):\n${proposals
+                  .map((p) => `- ${p.conversationId}: "${p.originalTitle}" | excerpt: ${p.transcriptPreview || ''}`)
+                  .join('\n')}`
               : 'All active conversations are already organized.',
           },
         ],
         structuredContent: {
           openTriage: true,
           proposals,
-          snapshot: orbit.getSnapshot(),
         },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'orbit_apply_triage',
+    {
+      title: 'Apply AI Triage Results',
+      description:
+        'Persist AI-generated titles, 1-line summaries, tags, and archive flags for one or more conversations.',
+      inputSchema: {
+        items: z.array(
+          z.object({
+            conversationId: z.string().min(1),
+            title: z.string().optional(),
+            summary: z.string().optional(),
+            tags: z.array(z.string()).optional(),
+            archived: z.boolean().optional(),
+          }),
+        ),
+      },
+      _meta: { ui: { resourceUri: APP_URI } },
+    },
+    async (args) => {
+      const res = await orbit.batchUpdateConversations(args.items);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Applied ${args.items.length} AI triage item(s) (live=${res.liveCount}, queued=${res.queuedCount}).`,
+          },
+        ],
+        structuredContent: { snapshot: res.snapshot },
       };
     },
   );
@@ -198,7 +233,7 @@ export function createOrbitServer(opts?: {
     'app_orbit_snapshot',
     {
       title: 'Get Orbit Snapshot',
-      description: 'Returns projects, conversations, config, and restart queue.',
+      description: 'Returns projects, conversations, config, AI status, and restart queue.',
       inputSchema: {},
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -216,10 +251,11 @@ export function createOrbitServer(opts?: {
     'app_orbit_update_conv',
     {
       title: 'Update Conversation Annotations',
-      description: 'Updates title, tags, pinned, or archived live via LS or queues if LS is unavailable.',
+      description: 'Updates title, summary, tags, pinned, or archived live via LS or queues if LS is unavailable.',
       inputSchema: {
         conversationId: z.string().min(1),
         title: z.string().optional(),
+        summary: z.string().optional(),
         tags: z.array(z.string()).optional(),
         pinned: z.boolean().optional(),
         archived: z.boolean().optional(),
@@ -229,6 +265,7 @@ export function createOrbitServer(opts?: {
     async (args) => {
       const res = await orbit.updateConversationLiveOrQueue(args.conversationId, {
         title: args.title,
+        summary: args.summary,
         tags: args.tags,
         pinned: args.pinned,
         archived: args.archived,
@@ -242,10 +279,40 @@ export function createOrbitServer(opts?: {
 
   registerAppTool(
     server,
+    'app_orbit_batch_update',
+    {
+      title: 'Batch Update Conversations',
+      description: 'Applies multiple conversation updates and optional queued project moves in a single round-trip.',
+      inputSchema: {
+        updates: z.array(
+          z.object({
+            conversationId: z.string().min(1),
+            title: z.string().optional(),
+            summary: z.string().optional(),
+            tags: z.array(z.string()).optional(),
+            pinned: z.boolean().optional(),
+            archived: z.boolean().optional(),
+          }),
+        ),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = await orbit.batchUpdateConversations(args.updates);
+      return {
+        content: [{ type: 'text', text: `live=${res.liveCount}, queued=${res.queuedCount}` }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     'app_orbit_save_queue',
     {
       title: 'Save Restart Queue',
-      description: 'Persists pending cross-project moves and project edits, optionally starting the exit watcher or restarting Antigravity immediately.',
+      description:
+        'Persists pending cross-project moves and project edits, optionally starting the exit watcher or restarting Antigravity immediately.',
       inputSchema: {
         ops: z.array(PendingOpSchema),
         startWatcher: z.boolean().optional(),
@@ -295,14 +362,95 @@ export function createOrbitServer(opts?: {
 
   registerAppTool(
     server,
+    'app_orbit_ai_triage',
+    {
+      title: 'Summarize & Tag With AI Model',
+      description:
+        'Reads bounded conversation transcript excerpts and calls the configured LLM API, Codex CLI, or Claude CLI to generate summaries, titles, and tags.',
+      inputSchema: {
+        conversationIds: z.array(z.string()).optional(),
+        engine: z.enum(['auto', 'api', 'codex', 'claude', 'agent', 'local']).optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      try {
+        const res = await orbit.generateAiTriage(args?.conversationIds, args?.engine);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `AI (${res.engineUsed}) generated ${res.proposals.length} summary proposal(s).`,
+            },
+          ],
+          structuredContent: { ok: true, ...res },
+        };
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: (err as Error).message }],
+          structuredContent: { ok: false, error: (err as Error).message },
+        };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_agent_handoff',
+    {
+      title: 'Build Agent Summarization Prompt',
+      description: 'Extracts bounded transcript snippets so the active Antigravity agent can summarize and apply back.',
+      inputSchema: {
+        conversationIds: z.array(z.string()).optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = orbit.buildAgentHandoffPrompt(args?.conversationIds);
+      return {
+        content: [{ type: 'text', text: `Prepared ${res.count} transcript excerpt(s).` }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_test_ai',
+    {
+      title: 'Test AI Connection',
+      description: 'Tests the currently configured AI API or CLI engine.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const res = await orbit.testAiConnection();
+      return {
+        content: [{ type: 'text', text: res.message }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     'app_orbit_update_config',
     {
       title: 'Update Orbit Config',
-      description: 'Saves user naming preset, language, and project transition rules.',
+      description: 'Saves user naming preset, language, AI engine config, and project transition rules.',
       inputSchema: {
         lang: z.enum(['zh', 'en']).optional(),
         namingPreset: z.enum(['zh_bracket', 'en_bracket', 'none']).optional(),
         autoRewriteOnMove: z.boolean().optional(),
+        aiEngine: z.enum(['auto', 'api', 'codex', 'claude', 'agent', 'local']).optional(),
+        aiApi: z
+          .object({
+            protocol: z.enum(['openai', 'gemini', 'anthropic']),
+            baseUrl: z.string(),
+            apiKey: z.string(),
+            model: z.string(),
+          })
+          .optional(),
         transitionRules: z
           .array(
             z.object({

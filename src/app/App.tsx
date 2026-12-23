@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -9,6 +9,8 @@ import {
   rewriteTitleForTargetProject,
 } from '../shared/naming.js';
 import type {
+  AiApiProtocol,
+  AiEngineId,
   NamingPreset,
   OrbitConversation,
   OrbitProject,
@@ -20,7 +22,8 @@ import { STRINGS } from './i18n.js';
 
 type NavFilter = 'all' | 'pinned' | 'unassigned' | 'archived' | string;
 
-const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.0' }, {});
+const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.1' }, {});
+const PAGE_SIZE = 60;
 
 const Ic = {
   orbit: (
@@ -95,6 +98,7 @@ export default function App() {
   const [nav, setNav] = useState<NavFilter>('all');
   const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [draftOps, setDraftOps] = useState<PendingOp[]>([]);
   const [editingConvId, setEditingConvId] = useState<string | null>(null);
   const [editingConvValue, setEditingConvValue] = useState('');
@@ -105,8 +109,12 @@ export default function App() {
   const [tagPickerConvId, setTagPickerConvId] = useState<string | null>(null);
   const [customTagInput, setCustomTagInput] = useState('');
   const [showTriage, setShowTriage] = useState(false);
-  const [triageEngine, setTriageEngine] = useState<'local' | 'agent'>('local');
+  const [triageTargetIds, setTriageTargetIds] = useState<string[] | undefined>(undefined);
   const [proposals, setProposals] = useState<TriageProposal[]>([]);
+  const [remainingTriage, setRemainingTriage] = useState(0);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [showRules, setShowRules] = useState(false);
   const [showRestartConfirm, setShowRestartConfirm] = useState(false);
   const [dragConvId, setDragConvId] = useState<string | null>(null);
@@ -114,17 +122,33 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [canMessageHost, setCanMessageHost] = useState(false);
 
+  // Settings form state
+  const [aiEngineForm, setAiEngineForm] = useState<AiEngineId>('auto');
+  const [aiProtoForm, setAiProtoForm] = useState<AiApiProtocol>('openai');
+  const [aiUrlForm, setAiUrlForm] = useState('https://api.openai.com/v1');
+  const [aiKeyForm, setAiKeyForm] = useState('');
+  const [aiModelForm, setAiModelForm] = useState('gpt-4o-mini');
+  const [aiTestMsg, setAiTestMsg] = useState<string | null>(null);
+
+  const hydratedRef = useRef(false);
+
   const showFlash = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
   };
 
   const applyToolResult = (sc: Record<string, unknown> | undefined) => {
     if (!sc) return;
     if (sc.snapshot) {
+      hydratedRef.current = true;
       const snap = sc.snapshot as OrbitSnapshot;
       setSnapshot(snap);
       setDraftOps(snap.pendingOps || []);
+      setAiEngineForm(snap.config.aiEngine);
+      setAiProtoForm(snap.config.aiApi.protocol);
+      setAiUrlForm(snap.config.aiApi.baseUrl);
+      setAiKeyForm(snap.config.aiApi.apiKey);
+      setAiModelForm(snap.config.aiApi.model);
     }
     if (sc.initialView === 'list' || sc.initialView === 'board') setView(sc.initialView);
     if (typeof sc.initialQuery === 'string' && sc.initialQuery) setQuery(sc.initialQuery);
@@ -147,11 +171,14 @@ export default function App() {
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       const caps = mcpApp.getHostCapabilities() as Record<string, unknown> | undefined;
       setCanMessageHost(Boolean(caps?.message));
-      try {
-        const res = await mcpApp.callServerTool({ name: 'app_orbit_snapshot', arguments: {} });
-        applyToolResult(res.structuredContent as Record<string, unknown> | undefined);
-      } catch {
-        // wait for ontoolresult
+      // Avoid redundant double snapshot fetch if ontoolresult already arrived
+      if (!hydratedRef.current) {
+        try {
+          const res = await mcpApp.callServerTool({ name: 'app_orbit_snapshot', arguments: {} });
+          applyToolResult(res.structuredContent as Record<string, unknown> | undefined);
+        } catch {
+          // wait for ontoolresult
+        }
       }
     });
   }, []);
@@ -159,7 +186,6 @@ export default function App() {
   const lang = snapshot?.config.lang ?? 'zh';
   const s = STRINGS[lang];
 
-  // Merge persisted projects + draft create/rename ops for instant WYSIWYG preview
   const effectiveProjects = useMemo<OrbitProject[]>(() => {
     if (!snapshot) return [];
     const list = snapshot.projects.map((p) => {
@@ -196,6 +222,7 @@ export default function App() {
       return {
         ...c,
         title: moveOp?.newTitle ?? annOp?.title ?? c.title,
+        summary: annOp?.summary ?? c.summary,
         tags: moveOp?.newTags ?? annOp?.tags ?? c.tags,
         pinned: annOp?.pinned ?? c.pinned,
         archived: annOp?.archived ?? c.archived,
@@ -251,10 +278,9 @@ export default function App() {
     [effectiveConvs],
   );
 
-  // Server actions
   const mutateConv = async (
     conv: OrbitConversation,
-    patch: { title?: string; tags?: string[]; pinned?: boolean; archived?: boolean },
+    patch: { title?: string; summary?: string; tags?: string[]; pinned?: boolean; archived?: boolean },
   ) => {
     const res = await mcpApp.callServerTool({
       name: 'app_orbit_update_conv',
@@ -262,14 +288,14 @@ export default function App() {
     });
     const sc = res.structuredContent as { mode?: string; snapshot?: OrbitSnapshot } | undefined;
     applyToolResult(sc as Record<string, unknown>);
-    showFlash(sc?.mode === 'live' ? `✓ ${conv.title}` : `Queued for restart: ${conv.title}`);
+    showFlash(sc?.mode === 'live' ? `✓ ${patch.title || conv.title}` : `Queued: ${conv.title}`);
   };
 
-  const stageProjectMove = (conv: OrbitConversation, targetProjectId: string) => {
-    if (!snapshot) return;
+  const buildStagedMove = (ops: PendingOp[], conv: OrbitConversation, targetProjectId: string): PendingOp[] => {
+    if (!snapshot) return ops;
     const origConv = snapshot.conversations.find((x) => x.id === conv.id);
     const origProj = origConv?.projectId || conv.projectId;
-    const nextOps = draftOps.filter(
+    const nextOps = ops.filter(
       (o) => !(o.kind === 'move_conversation' && o.conversationId === conv.id),
     );
     if (targetProjectId !== origProj) {
@@ -286,7 +312,11 @@ export default function App() {
         createdAt: new Date().toISOString(),
       });
     }
-    setDraftOps(nextOps);
+    return nextOps;
+  };
+
+  const stageProjectMove = (conv: OrbitConversation, targetProjectId: string) => {
+    setDraftOps((prev) => buildStagedMove(prev, conv, targetProjectId));
   };
 
   const stageCreateProject = (name: string) => {
@@ -318,11 +348,8 @@ export default function App() {
       );
       return;
     }
-    const filtered = draftOps.filter(
-      (op) => !(op.kind === 'rename_project' && op.projectId === proj.id),
-    );
-    setDraftOps([
-      ...filtered,
+    setDraftOps((prev) => [
+      ...prev.filter((op) => !(op.kind === 'rename_project' && op.projectId === proj.id)),
       {
         id: `renproj-${Date.now()}`,
         kind: 'rename_project',
@@ -334,14 +361,62 @@ export default function App() {
     ]);
   };
 
-  const openTriageModal = async (ids?: string[]) => {
+  const runLocalPreview = async (ids?: string[]) => {
+    setAiError(null);
     const res = await mcpApp.callServerTool({
       name: 'app_orbit_local_triage',
       arguments: ids ? { conversationIds: ids } : {},
     });
     const sc = res.structuredContent as { proposals?: TriageProposal[] } | undefined;
     setProposals(sc?.proposals || []);
+    setRemainingTriage(0);
+  };
+
+  const runAiTriage = async (ids?: string[]) => {
+    setAiBusy(true);
+    setAiError(null);
+    try {
+      const res = await mcpApp.callServerTool({
+        name: 'app_orbit_ai_triage',
+        arguments: ids ? { conversationIds: ids } : {},
+      });
+      const sc = res.structuredContent as {
+        ok?: boolean;
+        error?: string;
+        engineUsed?: string;
+        proposals?: TriageProposal[];
+        remainingCount?: number;
+      } | undefined;
+      if (!sc?.ok) {
+        setAiError(sc?.error || 'AI summarization failed.');
+      } else {
+        setProposals(sc.proposals || []);
+        setRemainingTriage(sc.remainingCount || 0);
+        showFlash(`✨ AI (${sc.engineUsed}) summarized ${sc.proposals?.length || 0} chat(s)`);
+      }
+    } catch (err) {
+      setAiError((err as Error).message);
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const openTriageModal = async (ids?: string[]) => {
+    setTriageTargetIds(ids);
     setShowTriage(true);
+    setAiError(null);
+    const hasAi =
+      snapshot &&
+      (snapshot.aiStatus.hasApiConfig ||
+        snapshot.aiStatus.hasCodexCli ||
+        snapshot.aiStatus.hasClaudeCli) &&
+      snapshot.config.aiEngine !== 'local' &&
+      snapshot.config.aiEngine !== 'agent';
+    if (hasAi) {
+      await runAiTriage(ids);
+    } else {
+      await runLocalPreview(ids);
+    }
   };
 
   const applyProposal = async (p: TriageProposal) => {
@@ -349,42 +424,83 @@ export default function App() {
     if (!conv) return;
     await mutateConv(conv, {
       title: p.suggestedTitle,
+      summary: p.suggestedSummary,
       tags: p.suggestedTags,
       ...(p.suggestArchive ? { archived: true } : {}),
     });
     if (p.suggestedProjectId && p.suggestedProjectId !== conv.projectId) {
       stageProjectMove(
-        { ...conv, title: p.suggestedTitle, tags: p.suggestedTags },
+        { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
         p.suggestedProjectId,
       );
     }
     setProposals((prev) => prev.filter((x) => x.conversationId !== p.conversationId));
   };
 
+  // Single batch RPC — prevents N sequential DB reads & UI re-render OOM!
   const applyAllProposals = async () => {
-    for (const p of proposals) {
-      await applyProposal(p);
+    if (proposals.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const updates = proposals.map((p) => ({
+        conversationId: p.conversationId,
+        title: p.suggestedTitle,
+        summary: p.suggestedSummary,
+        tags: p.suggestedTags,
+        ...(p.suggestArchive ? { archived: true } : {}),
+      }));
+      const res = await mcpApp.callServerTool({
+        name: 'app_orbit_batch_update',
+        arguments: { updates },
+      });
+      const sc = res.structuredContent as {
+        liveCount?: number;
+        queuedCount?: number;
+        snapshot?: OrbitSnapshot;
+      } | undefined;
+
+      // Stage any suggested project moves in one functional update
+      let nextOps = sc?.snapshot?.pendingOps ? [...sc.snapshot.pendingOps] : [...draftOps];
+      for (const p of proposals) {
+        if (!p.suggestedProjectId) continue;
+        const conv = effectiveConvs.find((c) => c.id === p.conversationId);
+        if (conv && p.suggestedProjectId !== conv.projectId) {
+          nextOps = buildStagedMove(
+            nextOps,
+            { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
+            p.suggestedProjectId,
+          );
+        }
+      }
+      if (sc?.snapshot) {
+        setSnapshot(sc.snapshot);
+      }
+      setDraftOps(nextOps);
+      setProposals([]);
+      if (remainingTriage === 0) setShowTriage(false);
+      showFlash(`✓ Applied ${updates.length} items (live=${sc?.liveCount ?? 0})`);
+    } finally {
+      setBatchBusy(false);
     }
-    setShowTriage(false);
   };
 
   const handoffToAgent = async () => {
     if (!canMessageHost) {
-      showFlash('Agent handoff requires opening Orbit inside a conversation pane.');
+      setAiError('请在任意对话窗口的侧边栏（+ Orbit）打开，才能直接唤醒当前对话模型；或前往「规范与设置」填写 API Key / 使用本地 Codex CLI。');
       return;
     }
-    const ids = proposals.slice(0, 15).map((p) => `${p.conversationId.slice(0, 8)} (${p.originalTitle})`);
+    const prep = await mcpApp.callServerTool({
+      name: 'app_orbit_agent_handoff',
+      arguments: triageTargetIds ? { conversationIds: triageTargetIds } : {},
+    });
+    const sc = prep.structuredContent as { prompt?: string; count?: number } | undefined;
+    if (!sc?.prompt) return;
     await mcpApp.sendMessage({
       role: 'user',
-      content: [
-        {
-          type: 'text',
-          text: `Please summarize, tag, and normalize titles for these unorganized conversations using my Orbit rules (${snapshot?.config.namingPreset}):\n${ids.join('\n')}`,
-        },
-      ],
+      content: [{ type: 'text', text: sc.prompt }],
     });
     setShowTriage(false);
-    showFlash('Sent batch triage request to active Antigravity Agent.');
+    showFlash(`已将 ${sc.count} 条对话摘要片段发给当前 Antigravity 模型总结并回写`);
   };
 
   const confirmRestartQueue = async () => {
@@ -424,17 +540,20 @@ export default function App() {
   const normalizeAllExisting = async () => {
     if (!snapshot) return;
     const preset: NamingPreset = snapshot.config.namingPreset;
-    let count = 0;
-    for (const c of effectiveConvs) {
-      if (c.archived) continue;
-      const formatted = formatTitleWithPreset(c.title, preset);
-      if (formatted !== c.title) {
-        await mutateConv(c, { title: formatted });
-        count++;
-      }
+    const updates = effectiveConvs
+      .filter((c) => !c.archived)
+      .map((c) => ({ conversationId: c.id, title: formatTitleWithPreset(c.title, preset), orig: c.title }))
+      .filter((u) => u.title !== u.orig)
+      .map(({ conversationId, title }) => ({ conversationId, title }));
+    if (updates.length > 0) {
+      const res = await mcpApp.callServerTool({
+        name: 'app_orbit_batch_update',
+        arguments: { updates },
+      });
+      applyToolResult(res.structuredContent as Record<string, unknown> | undefined);
     }
     setShowRules(false);
-    showFlash(`Normalized ${count} title(s)`);
+    showFlash(`Normalized ${updates.length} title(s)`);
   };
 
   if (!snapshot) {
@@ -448,6 +567,16 @@ export default function App() {
   }
 
   const activeConvs = effectiveConvs.filter((c) => !c.archived);
+  const windowedConvs = filteredConvs.slice(0, visibleLimit);
+  const aiStatus = snapshot.aiStatus;
+  const aiEngineBadge =
+    aiStatus.preferredEngine === 'api'
+      ? `API (${aiStatus.envDetectedLabel || snapshot.config.aiApi.model})`
+      : aiStatus.preferredEngine === 'codex'
+        ? 'Codex CLI'
+        : aiStatus.preferredEngine === 'claude'
+          ? 'Claude CLI'
+          : 'Local Rules';
 
   return (
     <div className="orbit-shell">
@@ -475,9 +604,12 @@ export default function App() {
 
           <input
             className="pt-input"
-            style={{ width: 190 }}
+            style={{ width: 180 }}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(PAGE_SIZE);
+            }}
             placeholder={s.search}
           />
 
@@ -645,179 +777,191 @@ export default function App() {
         <main className="main-pane">
           {view === 'list' ? (
             <div className="pt-card" style={{ overflow: 'hidden' }}>
-              {filteredConvs.length === 0 ? (
+              {windowedConvs.length === 0 ? (
                 <div style={{ padding: 48, textAlign: 'center', opacity: 0.65 }}>{s.empty}</div>
               ) : (
-                filteredConvs.map((c) => {
-                  const origProj = snapshot.conversations.find((x) => x.id === c.id)?.projectId;
-                  const moved = Boolean(origProj && origProj !== c.projectId);
-                  return (
-                    <div key={c.id}>
-                      <div className="item-row">
-                        <button
-                          className="icon-btn"
-                          style={{ color: c.pinned ? 'var(--color-ring-primary, #2563eb)' : undefined }}
-                          onClick={() => mutateConv(c, { pinned: !c.pinned })}
-                        >
-                          {Ic.pin(c.pinned)}
-                        </button>
+                <>
+                  {windowedConvs.map((c) => {
+                    const origProj = snapshot.conversations.find((x) => x.id === c.id)?.projectId;
+                    const moved = Boolean(origProj && origProj !== c.projectId);
+                    return (
+                      <div key={c.id}>
+                        <div className="item-row">
+                          <button
+                            className="icon-btn"
+                            style={{ color: c.pinned ? 'var(--color-ring-primary, #2563eb)' : undefined }}
+                            onClick={() => mutateConv(c, { pinned: !c.pinned })}
+                          >
+                            {Ic.pin(c.pinned)}
+                          </button>
 
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          {editingConvId === c.id ? (
-                            <input
-                              autoFocus
-                              className="pt-input"
-                              style={{ width: '100%' }}
-                              value={editingConvValue}
-                              onChange={(e) => setEditingConvValue(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            {editingConvId === c.id ? (
+                              <input
+                                autoFocus
+                                className="pt-input"
+                                style={{ width: '100%' }}
+                                value={editingConvValue}
+                                onChange={(e) => setEditingConvValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    const val = editingConvValue.trim();
+                                    setEditingConvId(null);
+                                    if (val && val !== c.title) mutateConv(c, { title: val });
+                                  }
+                                  if (e.key === 'Escape') setEditingConvId(null);
+                                }}
+                                onBlur={() => {
                                   const val = editingConvValue.trim();
                                   setEditingConvId(null);
                                   if (val && val !== c.title) mutateConv(c, { title: val });
-                                }
-                                if (e.key === 'Escape') setEditingConvId(null);
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <div
+                                  onDoubleClick={() => {
+                                    setEditingConvId(c.id);
+                                    setEditingConvValue(c.title);
+                                  }}
+                                  style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'text' }}
+                                >
+                                  {c.needsTriage && <span className="pt-dot" style={{ display: 'inline-block', marginRight: 6 }} />}
+                                  {c.title}
+                                </div>
+                                <div style={{ fontSize: 11, opacity: 0.68, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {c.summary || s.noSummary}
+                                </div>
+                              </>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                            {c.tags.length > 0 ? (
+                              c.tags.slice(0, 2).map((tg) => (
+                                <span key={tg} className="pt-pill">{tg}</span>
+                              ))
+                            ) : (
+                              <button
+                                className="pt-pill"
+                                style={{ cursor: 'pointer', color: 'var(--color-ring-primary, #2563eb)' }}
+                                onClick={() => openTriageModal([c.id])}
+                              >
+                                {Ic.spark} {s.quickTriage}
+                              </button>
+                            )}
+                          </div>
+
+                          <select
+                            className="pt-input"
+                            style={{
+                              maxWidth: 144,
+                              borderStyle: moved ? 'dashed' : undefined,
+                              borderColor: moved ? '#f59e0b' : undefined,
+                            }}
+                            value={c.projectId}
+                            onChange={(e) => stageProjectMove(c, e.target.value)}
+                          >
+                            {effectiveProjects.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          <span style={{ fontSize: 11, opacity: 0.65, width: 42, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                            {c.lastModifiedTime.slice(5, 10)}
+                          </span>
+
+                          <div className="row-actions">
+                            <button className="icon-btn" title={s.quickTriage} onClick={() => openTriageModal([c.id])}>
+                              {Ic.spark}
+                            </button>
+                            <button
+                              className="icon-btn"
+                              title="Rename"
+                              onClick={() => {
+                                setEditingConvId(c.id);
+                                setEditingConvValue(c.title);
                               }}
-                              onBlur={() => {
-                                const val = editingConvValue.trim();
-                                setEditingConvId(null);
-                                if (val && val !== c.title) mutateConv(c, { title: val });
+                            >
+                              {Ic.edit}
+                            </button>
+                            <button
+                              className="icon-btn"
+                              title="Tags"
+                              onClick={() => setTagPickerConvId((cur) => (cur === c.id ? null : c.id))}
+                            >
+                              {Ic.tag}
+                            </button>
+                            <button
+                              className="icon-btn"
+                              title="Archive"
+                              onClick={() => mutateConv(c, { archived: !c.archived })}
+                            >
+                              {Ic.arch}
+                            </button>
+                          </div>
+                        </div>
+
+                        {tagPickerConvId === c.id && (
+                          <div className="pt-well" style={{ margin: '0 12px 8px', padding: '8px 10px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                            {snapshot.config.defaultTagPalette.map((tg) => {
+                              const active = c.tags.includes(tg);
+                              return (
+                                <button
+                                  key={tg}
+                                  className="pt-pill"
+                                  style={{
+                                    cursor: 'pointer',
+                                    background: active ? 'var(--color-ring-primary, #2563eb)' : undefined,
+                                    color: active ? '#fff' : undefined,
+                                  }}
+                                  onClick={() => {
+                                    const next = active ? c.tags.filter((x) => x !== tg) : [...c.tags, tg];
+                                    mutateConv(c, { tags: next });
+                                  }}
+                                >
+                                  {tg}
+                                </button>
+                              );
+                            })}
+                            <input
+                              className="pt-input"
+                              style={{ width: 110 }}
+                              placeholder="+ Tag"
+                              value={customTagInput}
+                              onChange={(e) => setCustomTagInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && customTagInput.trim()) {
+                                  const next = Array.from(new Set([...c.tags, customTagInput.trim()]));
+                                  setCustomTagInput('');
+                                  mutateConv(c, { tags: next });
+                                }
                               }}
                             />
-                          ) : (
-                            <>
-                              <div
-                                onDoubleClick={() => {
-                                  setEditingConvId(c.id);
-                                  setEditingConvValue(c.title);
-                                }}
-                                style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'text' }}
-                              >
-                                {c.needsTriage && <span className="pt-dot" style={{ display: 'inline-block', marginRight: 6 }} />}
-                                {c.title}
-                              </div>
-                              <div style={{ fontSize: 11, opacity: 0.68, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {c.summary || s.noSummary}
-                              </div>
-                            </>
-                          )}
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                          {c.tags.length > 0 ? (
-                            c.tags.slice(0, 2).map((tg) => (
-                              <span key={tg} className="pt-pill">{tg}</span>
-                            ))
-                          ) : (
-                            <button
-                              className="pt-pill"
-                              style={{ cursor: 'pointer', color: 'var(--color-ring-primary, #2563eb)' }}
-                              onClick={() => openTriageModal([c.id])}
-                            >
-                              {Ic.spark} {s.quickTriage}
-                            </button>
-                          )}
-                        </div>
-
-                        <select
-                          className="pt-input"
-                          style={{
-                            maxWidth: 144,
-                            borderStyle: moved ? 'dashed' : undefined,
-                            borderColor: moved ? '#f59e0b' : undefined,
-                          }}
-                          value={c.projectId}
-                          onChange={(e) => stageProjectMove(c, e.target.value)}
-                        >
-                          {effectiveProjects.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
-
-                        <span style={{ fontSize: 11, opacity: 0.65, width: 42, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                          {c.lastModifiedTime.slice(5, 10)}
-                        </span>
-
-                        <div className="row-actions">
-                          <button className="icon-btn" title={s.quickTriage} onClick={() => openTriageModal([c.id])}>
-                            {Ic.spark}
-                          </button>
-                          <button
-                            className="icon-btn"
-                            title="Rename"
-                            onClick={() => {
-                              setEditingConvId(c.id);
-                              setEditingConvValue(c.title);
-                            }}
-                          >
-                            {Ic.edit}
-                          </button>
-                          <button
-                            className="icon-btn"
-                            title="Tags"
-                            onClick={() => setTagPickerConvId((cur) => (cur === c.id ? null : c.id))}
-                          >
-                            {Ic.tag}
-                          </button>
-                          <button
-                            className="icon-btn"
-                            title="Archive"
-                            onClick={() => mutateConv(c, { archived: !c.archived })}
-                          >
-                            {Ic.arch}
-                          </button>
-                        </div>
+                          </div>
+                        )}
                       </div>
-
-                      {tagPickerConvId === c.id && (
-                        <div className="pt-well" style={{ margin: '0 12px 8px', padding: '8px 10px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                          {snapshot.config.defaultTagPalette.map((tg) => {
-                            const active = c.tags.includes(tg);
-                            return (
-                              <button
-                                key={tg}
-                                className="pt-pill"
-                                style={{
-                                  cursor: 'pointer',
-                                  background: active ? 'var(--color-ring-primary, #2563eb)' : undefined,
-                                  color: active ? '#fff' : undefined,
-                                }}
-                                onClick={() => {
-                                  const next = active ? c.tags.filter((x) => x !== tg) : [...c.tags, tg];
-                                  mutateConv(c, { tags: next });
-                                }}
-                              >
-                                {tg}
-                              </button>
-                            );
-                          })}
-                          <input
-                            className="pt-input"
-                            style={{ width: 110 }}
-                            placeholder="+ Tag"
-                            value={customTagInput}
-                            onChange={(e) => setCustomTagInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && customTagInput.trim()) {
-                                const next = Array.from(new Set([...c.tags, customTagInput.trim()]));
-                                setCustomTagInput('');
-                                mutateConv(c, { tags: next });
-                              }
-                            }}
-                          />
-                        </div>
-                      )}
+                    );
+                  })}
+                  {filteredConvs.length > visibleLimit && (
+                    <div style={{ padding: 12, textAlign: 'center' }}>
+                      <button
+                        className="pt-btn pt-btn-secondary"
+                        onClick={() => setVisibleLimit((v) => v + PAGE_SIZE)}
+                      >
+                        {s.loadMore} ({filteredConvs.length - visibleLimit})
+                      </button>
                     </div>
-                  );
-                })
+                  )}
+                </>
               )}
             </div>
           ) : (
             <div className="board-wrap">
               {effectiveProjects.map((p) => {
-                const colItems = filteredConvs.filter((c) => c.projectId === p.id);
+                const colItems = filteredConvs.filter((c) => c.projectId === p.id).slice(0, visibleLimit);
                 return (
                   <div
                     key={p.id}
@@ -955,7 +1099,7 @@ export default function App() {
           {snapshot.watcherActive && <span className="pt-pill">{s.watcherReady}</span>}
           {toast && <span className="pt-pill" style={{ color: 'inherit' }}>{toast}</span>}
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {draftOps.length > 0 && (
             <button className="pt-btn pt-btn-secondary" onClick={clearQueue}>
               {s.clearQueue}
@@ -985,7 +1129,7 @@ export default function App() {
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
               <div>
                 <div style={{ fontSize: 14, fontWeight: 600 }}>{s.triageTitle}</div>
-                <div style={{ fontSize: 11, opacity: 0.7, marginTop: 2 }}>{s.triageSub}</div>
+                <div style={{ fontSize: 11, opacity: 0.72, marginTop: 2 }}>{s.triageSub}</div>
               </div>
               <button className="pt-btn pt-btn-secondary" onClick={() => setShowTriage(false)}>
                 {s.close}
@@ -993,29 +1137,49 @@ export default function App() {
             </div>
 
             <div className="pt-well" style={{ padding: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                <span className="pt-pill">
+                  <span className={`pt-dot ${aiStatus.preferredEngine !== 'local' ? 'green' : ''}`} />
+                  {aiEngineBadge}
+                </span>
                 <button
-                  className={`pt-btn ${triageEngine === 'local' ? 'pt-btn-primary' : 'pt-btn-secondary'}`}
-                  onClick={() => setTriageEngine('local')}
+                  className="pt-btn pt-btn-primary"
+                  disabled={aiBusy || aiStatus.preferredEngine === 'local'}
+                  onClick={() => runAiTriage(triageTargetIds)}
+                >
+                  {Ic.spark} {aiBusy ? s.runningAi : s.runAiBtn}
+                </button>
+                <button
+                  className="pt-btn pt-btn-secondary"
+                  disabled={aiBusy}
+                  onClick={() => runLocalPreview(triageTargetIds)}
                 >
                   {s.engineLocal}
                 </button>
-                <button
-                  className={`pt-btn ${triageEngine === 'agent' ? 'pt-btn-primary' : 'pt-btn-secondary'}`}
-                  onClick={() => setTriageEngine('agent')}
-                >
-                  {Ic.spark} {s.engineAgent}
-                </button>
+                {canMessageHost && (
+                  <button className="pt-btn pt-btn-secondary" disabled={aiBusy} onClick={handoffToAgent}>
+                    {s.engineAgent}
+                  </button>
+                )}
               </div>
-              {triageEngine === 'agent' && (
-                <button className="pt-btn pt-btn-primary" disabled={!canMessageHost || proposals.length === 0} onClick={handoffToAgent}>
-                  Send to Active Agent
-                </button>
-              )}
             </div>
 
+            {aiStatus.preferredEngine === 'local' && (
+              <div className="pt-well" style={{ padding: 8, fontSize: 11, opacity: 0.85 }}>
+                ℹ️ {s.noAiHint}
+              </div>
+            )}
+
+            {aiError && (
+              <div className="pt-well" style={{ padding: 8, fontSize: 11, borderColor: '#dc2626', color: '#dc2626' }}>
+                ⚠️ {aiError}
+              </div>
+            )}
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340, overflowY: 'auto' }}>
-              {proposals.length === 0 ? (
+              {aiBusy ? (
+                <div style={{ padding: 36, textAlign: 'center', opacity: 0.75 }}>{s.runningAi}</div>
+              ) : proposals.length === 0 ? (
                 <div style={{ padding: 32, textAlign: 'center', opacity: 0.7 }}>{s.allClean}</div>
               ) : (
                 proposals.map((p) => (
@@ -1024,12 +1188,15 @@ export default function App() {
                       <span style={{ fontSize: 11, opacity: 0.65, textDecoration: 'line-through', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {p.originalTitle}
                       </span>
-                      <button className="pt-btn pt-btn-primary" onClick={() => applyProposal(p)}>
-                        {s.adoptOne}
-                      </button>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <span className="pt-pill">{p.sourceEngine}</span>
+                        <button className="pt-btn pt-btn-primary" onClick={() => applyProposal(p)}>
+                          {s.adoptOne}
+                        </button>
+                      </div>
                     </div>
                     <div style={{ fontWeight: 600, fontSize: 12 }}>→ {p.suggestedTitle}</div>
-                    <div style={{ fontSize: 11, opacity: 0.75 }}>{p.suggestedSummary}</div>
+                    <div style={{ fontSize: 11, opacity: 0.82 }}>{p.suggestedSummary}</div>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
                       {p.suggestedTags.map((tg) => (
                         <span key={tg} className="pt-pill">{tg}</span>
@@ -1044,10 +1211,13 @@ export default function App() {
               )}
             </div>
 
-            {proposals.length > 0 && (
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button className="pt-btn pt-btn-primary" onClick={applyAllProposals}>
-                  {s.adoptAll} ({proposals.length})
+            {proposals.length > 0 && !aiBusy && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 11, opacity: 0.7 }}>
+                  {remainingTriage > 0 ? `本批 ${proposals.length} 条，还有 ${remainingTriage} 条待下一批` : ''}
+                </span>
+                <button className="pt-btn pt-btn-primary" disabled={batchBusy} onClick={applyAllProposals}>
+                  {batchBusy ? '...' : `${s.adoptAll} (${proposals.length})`}
                 </button>
               </div>
             )}
@@ -1094,7 +1264,7 @@ export default function App() {
       {/* Rules & Settings Modal */}
       {showRules && (
         <div className="modal-backdrop">
-          <div className="modal-box" style={{ maxWidth: 480 }}>
+          <div className="modal-box" style={{ maxWidth: 540 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <strong style={{ fontSize: 14 }}>{s.rulesTitle}</strong>
               <button className="pt-btn pt-btn-secondary" onClick={() => setShowRules(false)}>
@@ -1102,9 +1272,9 @@ export default function App() {
               </button>
             </div>
 
-            <div style={{ fontSize: 12, opacity: 0.75 }}>{s.presetLabel}</div>
+            <div style={{ fontSize: 12, fontWeight: 600 }}>{s.presetLabel}</div>
             {(['zh_bracket', 'en_bracket', 'none'] as NamingPreset[]).map((preset) => (
-              <label key={preset} className="pt-well" style={{ padding: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
+              <label key={preset} className="pt-well" style={{ padding: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <input
                     type="radio"
@@ -1122,7 +1292,7 @@ export default function App() {
               </label>
             ))}
 
-            <label className="pt-well" style={{ padding: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
+            <label className="pt-well" style={{ padding: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
               <span style={{ fontSize: 12 }}>{s.autoPrefixLabel}</span>
               <input
                 type="checkbox"
@@ -1131,7 +1301,100 @@ export default function App() {
               />
             </label>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 6 }}>
+            {/* AI Engine Settings */}
+            <div style={{ borderTop: '1px solid var(--color-border-secondary, rgba(127,127,127,0.18))', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{s.aiSectionLabel}</div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <select
+                  className="pt-input"
+                  value={aiEngineForm}
+                  onChange={(e) => setAiEngineForm(e.target.value as AiEngineId)}
+                >
+                  <option value="auto">Auto ({aiEngineBadge})</option>
+                  <option value="api">Direct API (OpenAI / DeepSeek / Gemini / Anthropic)</option>
+                  <option value="codex" disabled={!aiStatus.hasCodexCli}>
+                    Codex CLI {aiStatus.hasCodexCli ? '(Ready)' : '(Not Found)'}
+                  </option>
+                  <option value="claude" disabled={!aiStatus.hasClaudeCli}>
+                    Claude CLI {aiStatus.hasClaudeCli ? '(Ready)' : '(Not Found)'}
+                  </option>
+                  <option value="local">Offline Rules Only</option>
+                </select>
+                <button
+                  className="pt-btn pt-btn-secondary"
+                  onClick={async () => {
+                    await updateConfig({
+                      aiEngine: aiEngineForm,
+                      aiApi: { protocol: aiProtoForm, baseUrl: aiUrlForm, apiKey: aiKeyForm, model: aiModelForm },
+                    });
+                    setAiTestMsg('Testing…');
+                    const res = await mcpApp.callServerTool({ name: 'app_orbit_test_ai', arguments: {} });
+                    const sc = res.structuredContent as { ok?: boolean; message?: string } | undefined;
+                    setAiTestMsg(sc?.message || 'Done');
+                  }}
+                >
+                  {s.testAiBtn}
+                </button>
+              </div>
+
+              {(aiEngineForm === 'api' || aiEngineForm === 'auto') && (
+                <div className="pt-well" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <select
+                      className="pt-input"
+                      value={aiProtoForm}
+                      onChange={(e) => setAiProtoForm(e.target.value as AiApiProtocol)}
+                    >
+                      <option value="openai">OpenAI / DeepSeek / Ollama</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="anthropic">Anthropic Claude</option>
+                    </select>
+                    <input
+                      className="pt-input"
+                      style={{ flex: 1, minWidth: 140 }}
+                      placeholder="Base URL"
+                      value={aiUrlForm}
+                      onChange={(e) => setAiUrlForm(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <input
+                      className="pt-input"
+                      style={{ flex: 1, minWidth: 120 }}
+                      placeholder="Model (e.g. gpt-4o-mini / deepseek-chat)"
+                      value={aiModelForm}
+                      onChange={(e) => setAiModelForm(e.target.value)}
+                    />
+                    <input
+                      type="password"
+                      className="pt-input"
+                      style={{ flex: 1, minWidth: 140 }}
+                      placeholder="API Key (optional if using CLI)"
+                      value={aiKeyForm}
+                      onChange={(e) => setAiKeyForm(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <button
+                  className="pt-btn pt-btn-primary"
+                  onClick={async () => {
+                    await updateConfig({
+                      aiEngine: aiEngineForm,
+                      aiApi: { protocol: aiProtoForm, baseUrl: aiUrlForm, apiKey: aiKeyForm, model: aiModelForm },
+                    });
+                    showFlash('AI settings saved.');
+                  }}
+                >
+                  {s.saveAiBtn}
+                </button>
+                {aiTestMsg && <span style={{ fontSize: 11, opacity: 0.8 }}>{aiTestMsg}</span>}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 6, borderTop: '1px solid var(--color-border-secondary, rgba(127,127,127,0.18))' }}>
               <button className="pt-btn pt-btn-secondary" onClick={normalizeAllExisting}>
                 {s.normalizeAll}
               </button>

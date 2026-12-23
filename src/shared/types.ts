@@ -1,5 +1,24 @@
 export type NamingPreset = 'zh_bracket' | 'en_bracket' | 'none';
 export type UiLang = 'zh' | 'en';
+export type AiEngineId = 'auto' | 'api' | 'codex' | 'claude' | 'agent' | 'local';
+export type AiApiProtocol = 'openai' | 'gemini' | 'anthropic';
+
+export interface AiApiConfig {
+  protocol: AiApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface AiCapabilityStatus {
+  preferredEngine: AiEngineId;
+  hasApiConfig: boolean;
+  hasCodexCli: boolean;
+  codexPath?: string;
+  hasClaudeCli: boolean;
+  claudePath?: string;
+  envDetectedLabel?: string;
+}
 
 export interface ProjectTransitionRule {
   id: string;
@@ -15,6 +34,8 @@ export interface OrbitConfig {
   autoRewriteOnMove: boolean;
   transitionRules: ProjectTransitionRule[];
   defaultTagPalette: string[];
+  aiEngine: AiEngineId;
+  aiApi: AiApiConfig;
 }
 
 export interface OrbitProject {
@@ -47,6 +68,8 @@ export interface TriageProposal {
   suggestedTags: string[];
   suggestedProjectId?: string;
   suggestArchive: boolean;
+  sourceEngine: 'api' | 'codex' | 'claude' | 'agent' | 'local';
+  transcriptPreview?: string;
 }
 
 export type PendingOp =
@@ -110,6 +133,7 @@ export interface OrbitSnapshot {
   config: OrbitConfig;
   lsConnected: boolean;
   lsAddress: string | null;
+  aiStatus: AiCapabilityStatus;
   projects: OrbitProject[];
   conversations: OrbitConversation[];
   pendingOps: PendingOp[];

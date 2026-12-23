@@ -1,6 +1,6 @@
 {
   "name": "antigravity-orbit",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "A minimal, Fluent-styled Antigravity MCP App plugin for organizing, summarizing, tagging, and migrating conversations across projects.",
