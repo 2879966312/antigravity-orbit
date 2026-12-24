@@ -164,6 +164,27 @@ export function patchTrajectoryMetadataProto(
   return encodeWireFields(patchTrajectoryMetaFields(decodeWireFields(buf), opts));
 }
 
+export function extractTrajectoryLinkFromProto(rawInput: Uint8Array | Buffer): {
+  parentConversationId?: string;
+  rootConversationId?: string;
+} {
+  const buf = Buffer.isBuffer(rawInput) ? rawInput : Buffer.from(rawInput);
+  if (buf.length === 0) return {};
+  try {
+    const top = decodeWireFields(buf);
+    const f17 = top.find((f) => f.field === 17 && f.wireType === 2 && f.lenBytes);
+    if (!f17?.lenBytes) return {};
+    const sub = decodeWireFields(f17.lenBytes);
+    const f5 = sub.find((s) => s.field === 5 && s.wireType === 2 && s.lenBytes);
+    const f6 = sub.find((s) => s.field === 6 && s.wireType === 2 && s.lenBytes);
+    const parentConversationId = f5?.lenBytes?.toString('utf8').trim() || undefined;
+    const rootConversationId = f6?.lenBytes?.toString('utf8').trim() || undefined;
+    return { parentConversationId, rootConversationId };
+  } catch {
+    return {};
+  }
+}
+
 export function extractSummaryPreviewFromProto(rawInput: Uint8Array | Buffer): string {
   const buf = Buffer.isBuffer(rawInput) ? rawInput : Buffer.from(rawInput);
   if (buf.length === 0) return '';

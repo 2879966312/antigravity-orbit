@@ -1,24 +1,5 @@
 export type NamingPreset = 'zh_bracket' | 'en_bracket' | 'none';
 export type UiLang = 'zh' | 'en';
-export type AiEngineId = 'auto' | 'api' | 'codex' | 'claude' | 'agent' | 'local';
-export type AiApiProtocol = 'openai' | 'gemini' | 'anthropic';
-
-export interface AiApiConfig {
-  protocol: AiApiProtocol;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
-
-export interface AiCapabilityStatus {
-  preferredEngine: AiEngineId;
-  hasApiConfig: boolean;
-  hasCodexCli: boolean;
-  codexPath?: string;
-  hasClaudeCli: boolean;
-  claudePath?: string;
-  envDetectedLabel?: string;
-}
 
 export interface ProjectTransitionRule {
   id: string;
@@ -34,8 +15,6 @@ export interface OrbitConfig {
   autoRewriteOnMove: boolean;
   transitionRules: ProjectTransitionRule[];
   defaultTagPalette: string[];
-  aiEngine: AiEngineId;
-  aiApi: AiApiConfig;
 }
 
 export interface OrbitProject {
@@ -68,7 +47,7 @@ export interface TriageProposal {
   suggestedTags: string[];
   suggestedProjectId?: string;
   suggestArchive: boolean;
-  sourceEngine: 'api' | 'codex' | 'claude' | 'agent' | 'local';
+  sourceEngine: 'agent' | 'local';
   transcriptPreview?: string;
 }
 
@@ -141,7 +120,7 @@ export interface TriageJobState {
   jobId: string;
   running: boolean;
   cancelRequested: boolean;
-  mode: 'ai' | 'local';
+  mode: 'local';
   engineLabel: string;
   total: number;
   completed: number;
@@ -154,15 +133,59 @@ export interface TriageJobState {
   updatedAt: number;
 }
 
+export interface PluginUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  assetUrl: string | null;
+  assetSha256: string | null;
+  assetSize: number | null;
+  releaseNotes: string;
+  publishedAt: string | null;
+  checkedAt: number;
+  error?: string | null;
+}
+
+export type PluginUpdateStep =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'completed'
+  | 'failed';
+
+export interface PluginUpdateState {
+  status: PluginUpdateStep;
+  targetVersion?: string;
+  message?: string;
+  error?: string;
+  needsRestart?: boolean;
+  updatedAt: number;
+}
+
+export interface AgentTriageSessionState {
+  running: boolean;
+  conversationId: string | null;
+  initialUntriaged: number;
+  remainingUntriaged: number;
+  processedCount: number;
+  error: string | null;
+  updatedAt: number;
+}
+
 export interface OrbitSnapshot {
   config: OrbitConfig;
+  pluginVersion: string;
   lsConnected: boolean;
   lsAddress: string | null;
-  aiStatus: AiCapabilityStatus;
   projects: OrbitProject[];
   conversations: OrbitConversation[];
   pendingOps: PendingOp[];
   watcherActive: boolean;
   lastAppliedBatch?: { batchId: string; timestamp: string; appliedCount: number } | null;
   undoAvailable: boolean;
+  updateInfo: PluginUpdateInfo | null;
+  updateState: PluginUpdateState;
+  agentTriage?: AgentTriageSessionState;
 }

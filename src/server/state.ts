@@ -31,11 +31,15 @@ export class OrbitStateStore {
       const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as Partial<OrbitConfig>;
       return {
         ...structuredClone(DEFAULT_ORBIT_CONFIG),
-        ...parsed,
-        aiApi: {
-          ...structuredClone(DEFAULT_ORBIT_CONFIG.aiApi),
-          ...(parsed.aiApi || {}),
-        },
+        lang: parsed.lang === 'en' ? 'en' : 'zh',
+        namingPreset:
+          parsed.namingPreset === 'en_bracket' || parsed.namingPreset === 'none'
+            ? parsed.namingPreset
+            : 'zh_bracket',
+        autoRewriteOnMove:
+          typeof parsed.autoRewriteOnMove === 'boolean'
+            ? parsed.autoRewriteOnMove
+            : DEFAULT_ORBIT_CONFIG.autoRewriteOnMove,
         transitionRules: Array.isArray(parsed.transitionRules)
           ? parsed.transitionRules
           : structuredClone(DEFAULT_ORBIT_CONFIG.transitionRules),

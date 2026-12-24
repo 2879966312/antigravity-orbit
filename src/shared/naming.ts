@@ -31,13 +31,6 @@ export const DEFAULT_ORBIT_CONFIG: OrbitConfig = {
   autoRewriteOnMove: true,
   transitionRules: DEFAULT_TRANSITION_RULES,
   defaultTagPalette: ['Dev', 'Idea', 'Bugfix', 'Docs', 'Automation', 'Setup', 'Research', 'Personal'],
-  aiEngine: 'auto',
-  aiApi: {
-    protocol: 'openai',
-    baseUrl: 'https://api.openai.com/v1',
-    apiKey: '',
-    model: 'gpt-4o-mini',
-  },
 };
 
 const PREFIX_RE = /^(?:【([^】]+)】|\[([^\]]+)\])\s*(.*)$/;

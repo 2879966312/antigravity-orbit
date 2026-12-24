@@ -1,12 +1,12 @@
 {
   "name": "antigravity-orbit",
   "displayName": "Orbit",
-  "version": "1.0.3",
-  "description": "Calm, Fluent-styled conversation workspace for Antigravity: quick summarize & auto-tag, inline rename, pin, archive, and queueable cross-project drag-and-drop.",
+  "version": "1.0.4",
+  "description": "Calm, Fluent-styled conversation workspace for Antigravity: native AI summarize & auto-tag, inline rename, pin, archive, one-click updates, and queueable cross-project drag-and-drop.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open Orbit conversation workspace",
-    "Summarize and tag my unorganized conversations",
-    "Show my pending project migration queue"
+    "打开 Orbit 对话整理工作台",
+    "用 Orbit 总结并标记我未整理的对话",
+    "把 Orbit 标题模板设为【分类】标题并查看待整理对话"
   ]
 }

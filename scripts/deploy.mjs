@@ -12,6 +12,14 @@ fs.copyFileSync(path.join(root, 'plugin', 'mcp_config.json'), path.join(pluginTa
 fs.copyFileSync(path.join(root, 'plugin', 'assets', 'logo.svg'), path.join(pluginTarget, 'assets', 'logo.svg'));
 fs.copyFileSync(path.join(root, 'dist', 'server.mjs'), path.join(pluginTarget, 'server.mjs'));
 fs.copyFileSync(path.join(root, 'dist', 'offline-worker.mjs'), path.join(pluginTarget, 'offline-worker.mjs'));
+fs.copyFileSync(path.join(root, 'dist', 'update-worker.mjs'), path.join(pluginTarget, 'update-worker.mjs'));
+
+const skillsSrc = path.join(root, 'plugin', 'skills');
+const skillsDest = path.join(pluginTarget, 'skills');
+if (fs.existsSync(skillsSrc)) {
+  fs.rmSync(skillsDest, { recursive: true, force: true });
+  fs.cpSync(skillsSrc, skillsDest, { recursive: true });
+}
 
 console.log(`Deployed antigravity-orbit plugin to ${pluginTarget}`);
 

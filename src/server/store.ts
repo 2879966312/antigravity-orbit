@@ -11,28 +11,40 @@ import {
   rewriteTitleForTargetProject,
 } from '../shared/naming.js';
 import type {
-  AiEngineId,
+  AgentTriageSessionState,
   OrbitConfig,
   OrbitConversation,
   OrbitProject,
   OrbitSnapshot,
   PendingOp,
+  PluginUpdateInfo,
+  PluginUpdateState,
   TriageJobState,
   TriageProposal,
 } from '../shared/types.js';
 import {
-  getAiCapabilityStatus,
-  summarizeConversationsWithAi,
-  testAiEngineConnection,
-} from './aiSummarizer.js';
+  checkForPluginUpdate,
+  compareVersions,
+  getInstalledPluginVersion,
+  readUpdateCheckCache,
+  readUpdateState,
+  resolveDefaultPluginDir,
+  runPluginUpdateJob,
+  type UpdateFetcher,
+} from './updater.js';
 import {
+  createConversation,
+  getConversationState,
   resolveLsCredentials,
   resolveVerifiedLsCredentials,
   updateConversationLive,
 } from './lsClient.js';
 import { atomicWriteFile, type GeminiPaths } from './paths.js';
 import { readPbtxtFile, writePbtxtPatch } from './pbtxt.js';
-import { extractSummaryPreviewFromProto } from './protoPatch.js';
+import {
+  extractSummaryPreviewFromProto,
+  extractTrajectoryLinkFromProto,
+} from './protoPatch.js';
 import { applyQueueOffline, undoLastBatchOffline } from './offlineWorker.js';
 import { OrbitStateStore } from './state.js';
 import { extractBoundedTranscriptSnippet } from './transcriptReader.js';
@@ -58,11 +70,26 @@ export interface BatchConvUpdateItem {
 
 export class OrbitService {
   private triageJob: TriageJobState | null = null;
+  private updateJobPromise: Promise<PluginUpdateState> | null = null;
+  private agentTriageObservedRunning = false;
+  private agentTriage: AgentTriageSessionState = {
+    running: false,
+    conversationId: null,
+    initialUntriaged: 0,
+    remainingUntriaged: 0,
+    processedCount: 0,
+    error: null,
+    updatedAt: 0,
+  };
+  readonly pluginDir: string;
 
   constructor(
     readonly paths: GeminiPaths,
     readonly stateStore: OrbitStateStore,
-  ) {}
+    pluginDir?: string,
+  ) {
+    this.pluginDir = pluginDir || resolveDefaultPluginDir();
+  }
 
   listProjects(conversations: OrbitConversation[]): OrbitProject[] {
     const countMap = new Map<string, number>();
@@ -137,6 +164,16 @@ export class OrbitService {
           if (!r.conversation_id) continue;
           if (map.has(r.conversation_id) && source === 'antigravity-cli') continue;
 
+          if (r.raw_summary && r.raw_summary.byteLength <= 262_144) {
+            const link = extractTrajectoryLinkFromProto(r.raw_summary);
+            if (
+              link.parentConversationId ||
+              (link.rootConversationId && link.rootConversationId !== r.conversation_id)
+            ) {
+              continue;
+            }
+          }
+
           const annPath = path.join(this.paths.annotationsDir, `${r.conversation_id}.pbtxt`);
           const ann = readPbtxtFile(annPath);
           const title = ann.title || (r.title || '').trim() || r.conversation_id;
@@ -183,18 +220,27 @@ export class OrbitService {
 
   getSnapshot(): OrbitSnapshot {
     const config = this.stateStore.loadConfig();
+    const pluginVersion = getInstalledPluginVersion(this.pluginDir);
     const creds = resolveLsCredentials(process.env, this.paths.geminiDir);
     const conversations = this.listConversations();
     const projects = this.listProjects(conversations);
     const pendingOps = this.stateStore.loadQueue();
     const history = this.stateStore.readUndoHistory();
     const last = history.length ? history[history.length - 1] : null;
+    const cachedUpdate = readUpdateCheckCache(this.stateStore.dataDir);
+    const updateInfo = cachedUpdate
+      ? {
+          ...cachedUpdate,
+          currentVersion: pluginVersion,
+          hasUpdate: compareVersions(cachedUpdate.latestVersion || pluginVersion, pluginVersion) > 0,
+        }
+      : null;
 
     return {
       config,
+      pluginVersion,
       lsConnected: Boolean(creds),
       lsAddress: creds?.baseUrl || null,
-      aiStatus: getAiCapabilityStatus(config),
       projects,
       conversations,
       pendingOps,
@@ -203,6 +249,9 @@ export class OrbitService {
         ? { batchId: last.batchId, timestamp: last.timestamp, appliedCount: last.appliedCount }
         : null,
       undoAvailable: history.length > 0,
+      updateInfo,
+      updateState: readUpdateState(this.stateStore.dataDir),
+      agentTriage: { ...this.agentTriage },
     };
   }
 
@@ -312,14 +361,31 @@ export class OrbitService {
     return this.getSnapshot();
   }
 
+  getUntriagedConversations(convs?: OrbitConversation[]): OrbitConversation[] {
+    const all = convs ?? this.listConversations();
+    const pendingIds = new Set(
+      this.stateStore
+        .loadQueue()
+        .filter((op) => op.kind === 'update_annotation' && (op.title !== undefined || op.tags !== undefined))
+        .map((op) => (op.kind === 'update_annotation' ? op.conversationId : '')),
+    );
+    return all.filter(
+      (c) =>
+        !c.archived &&
+        c.needsTriage &&
+        !pendingIds.has(c.id) &&
+        c.id !== this.agentTriage.conversationId,
+    );
+  }
+
   generateLocalTriage(conversationIds?: string[]): TriageProposal[] {
     const config = this.stateStore.loadConfig();
     const convs = this.listConversations();
     const projects = this.listProjects(convs);
     const targets = conversationIds?.length
       ? convs.filter((c) => conversationIds.includes(c.id))
-      : convs.filter((c) => c.needsTriage);
-    return targets.slice(0, 25).map((c) => {
+      : this.getUntriagedConversations(convs);
+    return targets.map((c) => {
       const proposal = analyzeConversationLocally(c, projects, config);
       const excerpt = extractBoundedTranscriptSnippet(this.paths, c.id, c.summary, 200);
       return {
@@ -329,91 +395,290 @@ export class OrbitService {
     });
   }
 
-  async generateAiTriage(
+  buildAgentHandoffPrompt(
     conversationIds?: string[],
-    engineOverride?: AiEngineId,
-    autoApply = false,
-  ): Promise<{
-    engineUsed: 'api' | 'codex' | 'claude';
-    proposals: TriageProposal[];
-    remainingCount: number;
-    snapshot?: OrbitSnapshot;
-  }> {
+    extraInstruction?: string,
+  ): { prompt: string; count: number; conversationIds: string[] } {
     const config = this.stateStore.loadConfig();
     const convs = this.listConversations();
-    const projects = this.listProjects(convs);
-    const targets = conversationIds?.length
-      ? convs.filter((c) => conversationIds.includes(c.id))
-      : convs.filter((c) => c.needsTriage);
+    const untriaged = this.getUntriagedConversations(convs);
+    const selectedSet = conversationIds?.length ? new Set(conversationIds) : null;
+    const targets = selectedSet ? convs.filter((c) => selectedSet.has(c.id)) : untriaged;
 
-    const res = await summarizeConversationsWithAi({
-      paths: this.paths,
-      conversations: targets,
-      projects,
-      config,
-      engineOverride,
-    });
+    const presetDesc =
+      config.namingPreset === 'zh_bracket'
+        ? '【分类】简洁中文任务名（例如：【开发】、【需求】、【问答】、【创意】、【工具】、【排障】、【文档】、【生活】、【定时】）'
+        : config.namingPreset === 'en_bracket'
+          ? '[Category] Concise Title (e.g. [Dev], [Idea], [Tools], [Debug], [Docs])'
+          : '简洁任务标题（不加括号前缀，仅使用标签分类）';
 
-    let snapshot: OrbitSnapshot | undefined;
-    if (autoApply && res.proposals.length > 0) {
-      const applied = await this.batchUpdateConversations(
-        res.proposals.map((p) => ({
-          conversationId: p.conversationId,
-          title: p.suggestedTitle,
-          summary: p.suggestedSummary,
-          tags: p.suggestedTags,
-        })),
-      );
-      snapshot = applied.snapshot;
+    const langHint = config.lang === 'en' ? 'English' : '简体中文';
+    const extraLine = extraInstruction?.trim() ? `\n- 补充要求 / Extra note: ${extraInstruction.trim()}` : '';
+
+    // When summarizing specific <= 10 selected items, inline their excerpts directly for instant 1-shot apply.
+    if (selectedSet && targets.length > 0 && targets.length <= 10) {
+      const blocks = targets.map((c, idx) => {
+        const excerpt = extractBoundedTranscriptSnippet(this.paths, c.id, c.summary, 520);
+        return `${idx + 1}. id=${c.id} | title="${c.title}"\n   excerpt: ${excerpt || '(empty)'}`;
+      });
+      const header =
+        config.lang === 'en'
+          ? [
+              `Please summarize, tag, and normalize titles for these ${targets.length} Antigravity conversation(s), then immediately call the MCP tool \`orbit_apply_triage\` to save them:`,
+              `- Language: ${langHint}`,
+              `- Title format: ${presetDesc}`,
+              '- Summary: 1 concise sentence (<= 45 words) covering task and outcome/status',
+              `- Tags: 2 to 3 short specific tags; NEVER archive conversations (do not set archived=true)${extraLine}`,
+            ]
+          : [
+              `请帮我用 Orbit 总结以下 ${targets.length} 条 Antigravity 对话，生成规范标题、1句话摘要（不超过45字，概括核心任务与结果/状态）和 2~3 个短标签（禁止自动归档任何对话，不要传 archived=true），并立即调用 MCP 工具 \`orbit_apply_triage\` 保存结果：`,
+              `- 输出语言：${langHint}`,
+              `- 标题规范：${presetDesc}${extraLine}`,
+            ];
+      return {
+        prompt: [...header, '', ...blocks].join('\n'),
+        count: targets.length,
+        conversationIds: targets.map((t) => t.id),
+      };
     }
 
+    // Unlimited batch loop mode: instruct Antigravity to process ALL untriaged conversations in chunks via MCP
+    const targetIdsHint =
+      selectedSet && targets.length > 0
+        ? `\n- 仅整理以下指定 conversationId（共 ${targets.length} 条）：${targets.map((t) => t.id).join(', ')}`
+        : '';
+
+    const prompt =
+      config.lang === 'en'
+        ? [
+            `Please use Orbit MCP tools to summarize, tag, and normalize ALL ${targets.length} remaining untriaged Antigravity conversation(s) until none remain:`,
+            '1. Repeatedly call `orbit_triage_untriaged` (with `limit: 20`).',
+            `2. For each batch, generate a normalized title (${presetDesc}), 1 concise sentence summary (<= 45 words) in ${langHint}, and 2–3 short tags. NEVER archive any conversation (do not set \`archived: true\`).`,
+            `3. Immediately call \`orbit_apply_triage\` for each batch and continue until 0 untriaged conversations remain.${extraLine}${targetIdsHint}`,
+          ].join('\n')
+        : [
+            `请帮我用 Orbit MCP 工具自动总结并整理全部剩余未整理的 ${targets.length} 条 Antigravity 对话，直到全部处理完成：`,
+            '1. 循环调用 MCP 工具 `orbit_triage_untriaged`（建议每次 `limit: 20`）获取未整理对话与摘要片段；',
+            `2. 为每批对话生成：规范标题（${presetDesc}）、1句话摘要（${langHint}，不超过45字，概括核心任务与结果/状态）、2~3 个短标签（严禁自动归档任何对话，不要传 \`archived: true\`）；`,
+            `3. 每批生成后立即调用 \`orbit_apply_triage\` 保存结果，然后继续拉取下一批，直至待整理数为 0。${extraLine}${targetIdsHint}`,
+          ].join('\n');
+
     return {
-      ...res,
-      remainingCount: Math.max(0, targets.length - res.proposals.length),
-      ...(snapshot ? { snapshot } : {}),
+      prompt,
+      count: targets.length,
+      conversationIds: targets.map((t) => t.id),
     };
   }
 
-  buildAgentHandoffPrompt(conversationIds?: string[]): { prompt: string; count: number } {
-    const config = this.stateStore.loadConfig();
-    const convs = this.listConversations();
-    const targets = (
-      conversationIds?.length
-        ? convs.filter((c) => conversationIds.includes(c.id))
-        : convs.filter((c) => c.needsTriage)
-    ).slice(0, 6);
+  async startAgentTriageSession(
+    conversationIds?: string[],
+    customPrompt?: string,
+  ): Promise<{
+    ok: boolean;
+    alreadyClean?: boolean;
+    error?: string;
+    session: AgentTriageSessionState;
+    snapshot?: OrbitSnapshot;
+  }> {
+    if (this.agentTriage.running) {
+      return { ok: true, session: { ...this.agentTriage } };
+    }
 
-    const blocks = targets.map((c, idx) => {
-      const excerpt = extractBoundedTranscriptSnippet(this.paths, c.id, c.summary, 700);
-      return `${idx + 1}. id=${c.id} | title="${c.title}"\n   excerpt: ${excerpt || '(empty)'}`;
+    const creds = await resolveVerifiedLsCredentials(process.env, this.paths.geminiDir);
+    if (!creds) {
+      return { ok: false, error: 'LS_UNAVAILABLE', session: { ...this.agentTriage } };
+    }
+
+    const untriaged = this.getUntriagedConversations();
+    const targets = conversationIds?.length ? conversationIds : untriaged.map((c) => c.id);
+    if (targets.length === 0) {
+      return { ok: true, alreadyClean: true, session: { ...this.agentTriage } };
+    }
+
+    const handoff = this.buildAgentHandoffPrompt(conversationIds);
+    const promptText = customPrompt?.trim() || handoff.prompt;
+    try {
+      const created = await createConversation(
+        {
+          title: '【工具】Orbit 自动整理对话',
+          model: 'flash',
+          tags: ['Orbit', '自动整理'],
+          prompt: promptText,
+        },
+        creds,
+      );
+      this.agentTriageObservedRunning = false;
+      this.agentTriage = {
+        running: true,
+        conversationId: created.id,
+        initialUntriaged: handoff.count,
+        remainingUntriaged: handoff.count,
+        processedCount: 0,
+        error: null,
+        updatedAt: Date.now(),
+      };
+      return {
+        ok: true,
+        session: { ...this.agentTriage },
+        snapshot: this.getSnapshot(),
+      };
+    } catch (err) {
+      const msg = (err as Error).message || 'Failed to launch Antigravity summarization';
+      this.agentTriage = {
+        ...this.agentTriage,
+        running: false,
+        error: msg,
+        updatedAt: Date.now(),
+      };
+      return { ok: false, error: msg, session: { ...this.agentTriage } };
+    }
+  }
+
+  async getAgentTriageStatus(): Promise<{
+    session: AgentTriageSessionState;
+    snapshot: OrbitSnapshot;
+  }> {
+    if (this.agentTriage.running && this.agentTriage.conversationId) {
+      const convId = this.agentTriage.conversationId;
+      const untriagedNow = this.getUntriagedConversations().length;
+      const processed = Math.max(0, this.agentTriage.initialUntriaged - untriagedNow);
+      let runState = 'RUN_STATE_RUNNING';
+
+      const creds = await resolveVerifiedLsCredentials(process.env, this.paths.geminiDir);
+      if (creds) {
+        try {
+          const st = await getConversationState(convId, creds);
+          runState = st.runState;
+        } catch {
+          // ignore transient status poll error
+        }
+      }
+
+      if (runState === 'RUN_STATE_RUNNING') {
+        this.agentTriageObservedRunning = true;
+      }
+
+      const elapsed = Date.now() - this.agentTriage.updatedAt;
+      const doneByIdle =
+        runState === 'RUN_STATE_IDLE' &&
+        (this.agentTriageObservedRunning ? elapsed > 1200 : elapsed > 15_000);
+      const doneByZero = untriagedNow === 0 && elapsed > 1200;
+
+      if (doneByIdle || doneByZero) {
+        this.agentTriage = {
+          ...this.agentTriage,
+          running: false,
+          remainingUntriaged: untriagedNow,
+          processedCount: processed,
+          updatedAt: Date.now(),
+        };
+        if (creds) {
+          try {
+            await updateConversationLive(convId, { archived: true }, creds);
+          } catch {
+            // ignore archive cleanup error
+          }
+        }
+      } else {
+        this.agentTriage = {
+          ...this.agentTriage,
+          remainingUntriaged: untriagedNow,
+          processedCount: processed,
+        };
+      }
+    }
+
+    return {
+      session: { ...this.agentTriage },
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  async stopAgentTriageSession(): Promise<{ session: AgentTriageSessionState; snapshot: OrbitSnapshot }> {
+    const convId = this.agentTriage.conversationId;
+    this.agentTriage = {
+      ...this.agentTriage,
+      running: false,
+      updatedAt: Date.now(),
+    };
+    if (convId) {
+      const creds = await resolveVerifiedLsCredentials(process.env, this.paths.geminiDir);
+      if (creds) {
+        try {
+          await updateConversationLive(convId, { archived: true }, creds);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return {
+      session: { ...this.agentTriage },
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  async checkForUpdate(
+    force = false,
+    fetcher?: UpdateFetcher,
+  ): Promise<{ updateInfo: PluginUpdateInfo; updateState: PluginUpdateState }> {
+    const updateInfo = await checkForPluginUpdate({
+      pluginDir: this.pluginDir,
+      dataDir: this.stateStore.dataDir,
+      force,
+      fetcher,
     });
-
-    const prompt = [
-      `Please summarize, tag, and normalize titles for these ${targets.length} conversations (naming preset: ${config.namingPreset}, language: ${config.lang}), then immediately call the MCP tool \`orbit_apply_triage\` with your results:`,
-      '',
-      ...blocks,
-    ].join('\n');
-
-    return { prompt, count: targets.length };
+    return {
+      updateInfo,
+      updateState: readUpdateState(this.stateStore.dataDir),
+    };
   }
 
-  async testAiConnection(): Promise<{ ok: boolean; message: string }> {
-    const config = this.stateStore.loadConfig();
-    return testAiEngineConnection(config);
+  async startPluginUpdate(fetcher?: UpdateFetcher): Promise<{ ok: boolean; updateState: PluginUpdateState }> {
+    const cur = readUpdateState(this.stateStore.dataDir);
+    if (this.updateJobPromise || ['downloading', 'verifying', 'installing'].includes(cur.status)) {
+      return { ok: true, updateState: cur };
+    }
+    const job = runPluginUpdateJob({
+      pluginDir: this.pluginDir,
+      dataDir: this.stateStore.dataDir,
+      fetcher,
+    }).finally(() => {
+      this.updateJobPromise = null;
+    });
+    this.updateJobPromise = job;
+    // Allow fast sync transitions (or instant validation errors) to settle before returning
+    await Promise.race([job, new Promise((r) => setTimeout(r, 120))]);
+    const latest = readUpdateState(this.stateStore.dataDir);
+    return { ok: latest.status !== 'failed', updateState: latest };
   }
 
-  startTriageJob(opts: { conversationIds?: string[]; mode?: 'ai' | 'local' }): {
+  getUpdateStatus(): {
+    pluginVersion: string;
+    updateInfo: PluginUpdateInfo | null;
+    updateState: PluginUpdateState;
+  } {
+    const pluginVersion = getInstalledPluginVersion(this.pluginDir);
+    const cached = readUpdateCheckCache(this.stateStore.dataDir);
+    const updateInfo = cached
+      ? {
+          ...cached,
+          currentVersion: pluginVersion,
+          hasUpdate: compareVersions(cached.latestVersion || pluginVersion, pluginVersion) > 0,
+        }
+      : null;
+    return {
+      pluginVersion,
+      updateInfo,
+      updateState: readUpdateState(this.stateStore.dataDir),
+    };
+  }
+
+  startTriageJob(opts: { conversationIds?: string[]; mode?: 'local' }): {
     ok: boolean;
     error?: string;
     job: TriageJobState | null;
   } {
-    const config = this.stateStore.loadConfig();
-    const status = getAiCapabilityStatus(config);
-    const mode: 'ai' | 'local' = opts.mode === 'local' ? 'local' : 'ai';
-
-    if (mode === 'ai' && status.preferredEngine === 'local') {
-      return { ok: false, error: 'NO_AI_ENGINE', job: this.triageJob };
-    }
+    const mode = 'local' as const;
 
     const convs = this.listConversations();
     const targets = opts.conversationIds?.length
@@ -445,7 +710,7 @@ export class OrbitService {
       running: true,
       cancelRequested: false,
       mode,
-      engineLabel: mode === 'local' ? 'local' : status.preferredEngine,
+      engineLabel: 'local',
       total: targets.length,
       completed: 0,
       queuedIds: [...targets],
@@ -499,37 +764,21 @@ export class OrbitService {
         !this.triageJob.cancelRequested &&
         this.triageJob.queuedIds.length > 0
       ) {
-        const config = this.stateStore.loadConfig();
-        const status = getAiCapabilityStatus(config);
-        const chunkSize =
-          this.triageJob.mode === 'local'
-            ? 8
-            : status.preferredEngine === 'api'
-              ? 4
-              : 2;
-
-        const chunk = this.triageJob.queuedIds.splice(0, chunkSize);
+        const chunk = this.triageJob.queuedIds.splice(0, 8);
         this.triageJob.activeIds = chunk;
         this.triageJob.updatedAt = Date.now();
 
         try {
-          let proposals: TriageProposal[] = [];
-          if (this.triageJob.mode === 'local') {
-            proposals = this.generateLocalTriage(chunk);
-            if (proposals.length > 0) {
-              await this.batchUpdateConversations(
-                proposals.map((p) => ({
-                  conversationId: p.conversationId,
-                  title: p.suggestedTitle,
-                  summary: p.suggestedSummary,
-                  tags: p.suggestedTags,
-                })),
-              );
-            }
-          } else {
-            const res = await this.generateAiTriage(chunk, undefined, true);
-            proposals = res.proposals;
-            this.triageJob.engineLabel = res.engineUsed;
+          const proposals = this.generateLocalTriage(chunk);
+          if (proposals.length > 0) {
+            await this.batchUpdateConversations(
+              proposals.map((p) => ({
+                conversationId: p.conversationId,
+                title: p.suggestedTitle,
+                summary: p.suggestedSummary,
+                tags: p.suggestedTags,
+              })),
+            );
           }
 
           if (!this.triageJob || this.triageJob.jobId !== jobId) break;
@@ -581,7 +830,6 @@ export class OrbitService {
     const next: OrbitConfig = {
       ...cur,
       ...patch,
-      aiApi: patch.aiApi ? { ...cur.aiApi, ...patch.aiApi } : cur.aiApi,
     };
     this.stateStore.saveConfig(next);
     return this.getSnapshot();

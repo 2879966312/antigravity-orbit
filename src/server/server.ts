@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { resolveGeminiPaths } from './paths.js';
 import { OrbitStateStore } from './state.js';
 import { OrbitService } from './store.js';
+import { getInstalledPluginVersion } from './updater.js';
 
 export const APP_URI = 'ui://orbit/app.html';
 
@@ -88,13 +89,15 @@ export function createOrbitServer(opts?: {
   geminiDir?: string;
   dataDir?: string;
   appHtmlPath?: string;
+  pluginDir?: string;
 }) {
   const paths = resolveGeminiPaths(opts?.geminiDir);
   const stateStore = new OrbitStateStore(opts?.dataDir);
-  const orbit = new OrbitService(paths, stateStore);
+  const orbit = new OrbitService(paths, stateStore, opts?.pluginDir);
+  const pluginVersion = getInstalledPluginVersion(orbit.pluginDir);
 
   const server = new McpServer(
-    { name: 'antigravity-orbit', version: '1.0.3' },
+    { name: 'antigravity-orbit', version: pluginVersion },
     { capabilities: { resources: {}, tools: {} } },
   );
 
@@ -173,13 +176,15 @@ export function createOrbitServer(opts?: {
       _meta: { ui: { resourceUri: APP_URI } },
     },
     async (args) => {
-      const proposals = orbit.generateLocalTriage().slice(0, args?.limit ?? 15);
+      const cfg = stateStore.loadConfig();
+      const allUntriaged = orbit.generateLocalTriage();
+      const proposals = allUntriaged.slice(0, args?.limit ?? 20);
       return {
         content: [
           {
             type: 'text',
             text: proposals.length
-              ? `Found ${proposals.length} untriaged conversation(s):\n${proposals
+              ? `Current Orbit settings: namingPreset=${cfg.namingPreset}, lang=${cfg.lang}.\nFound ${proposals.length} untriaged conversation(s) (${allUntriaged.length} total remaining):\n${proposals
                   .map((p) => `- ${p.conversationId}: "${p.originalTitle}" | excerpt: ${p.transcriptPreview || ''}`)
                   .join('\n')}`
               : 'All active conversations are already organized.',
@@ -187,6 +192,8 @@ export function createOrbitServer(opts?: {
         ],
         structuredContent: {
           openTriage: true,
+          config: cfg,
+          totalRemaining: allUntriaged.length,
           proposals,
         },
       };
@@ -199,7 +206,7 @@ export function createOrbitServer(opts?: {
     {
       title: 'Apply AI Triage Results',
       description:
-        'Persist AI-generated titles, 1-line summaries, tags, and archive flags for one or more conversations.',
+        'Persist AI-generated titles, 1-line summaries, and tags for one or more conversations (never archives user conversations).',
       inputSchema: {
         items: z.array(
           z.object({
@@ -214,15 +221,73 @@ export function createOrbitServer(opts?: {
       _meta: { ui: { resourceUri: APP_URI } },
     },
     async (args) => {
-      const res = await orbit.batchUpdateConversations(args.items);
+      // Never allow automated AI triage to silently archive user conversations
+      const sanitized = args.items.map(({ conversationId, title, summary, tags }) => ({
+        conversationId,
+        ...(title !== undefined ? { title } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+      }));
+      const res = await orbit.batchUpdateConversations(sanitized);
       return {
         content: [
           {
             type: 'text',
-            text: `Applied ${args.items.length} AI triage item(s) (live=${res.liveCount}, queued=${res.queuedCount}).`,
+            text: `Applied ${sanitized.length} AI triage item(s) (live=${res.liveCount}, queued=${res.queuedCount}).`,
           },
         ],
         structuredContent: { snapshot: res.snapshot },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'orbit_get_settings',
+    {
+      title: 'Get Orbit Settings',
+      description: 'Read current Orbit language, title naming preset, and cross-project prefix rewrite settings.',
+      inputSchema: {},
+      _meta: { ui: { resourceUri: APP_URI } },
+    },
+    async () => {
+      const cfg = stateStore.loadConfig();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Orbit settings: lang=${cfg.lang}, namingPreset=${cfg.namingPreset}, autoRewriteOnMove=${cfg.autoRewriteOnMove}.`,
+          },
+        ],
+        structuredContent: { config: cfg },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'orbit_update_settings',
+    {
+      title: 'Update Orbit Settings',
+      description:
+        'Update Orbit language (zh/en), title naming preset (zh_bracket=【分类】标题, en_bracket=[Category] Title, none=Tags only), or cross-project auto prefix rewrite directly from chat.',
+      inputSchema: {
+        lang: z.enum(['zh', 'en']).optional(),
+        namingPreset: z.enum(['zh_bracket', 'en_bracket', 'none']).optional(),
+        autoRewriteOnMove: z.boolean().optional(),
+      },
+      _meta: { ui: { resourceUri: APP_URI } },
+    },
+    async (args) => {
+      const snapshot = orbit.updateConfig(args);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Updated Orbit settings: lang=${snapshot.config.lang}, namingPreset=${snapshot.config.namingPreset}, autoRewriteOnMove=${snapshot.config.autoRewriteOnMove}.`,
+          },
+        ],
+        structuredContent: { snapshot, config: snapshot.config },
       };
     },
   );
@@ -362,40 +427,58 @@ export function createOrbitServer(opts?: {
 
   registerAppTool(
     server,
-    'app_orbit_ai_triage',
+    'app_orbit_start_agent_triage',
     {
-      title: 'Summarize & Tag With AI Model',
-      description:
-        'Reads bounded conversation transcript excerpts and calls the configured LLM API, Codex CLI, or Claude CLI to generate summaries, titles, and tags.',
+      title: 'Start Antigravity Background Triage Conversation',
+      description: 'Launches an Antigravity conversation via ConversationService to summarize all untriaged conversations automatically.',
       inputSchema: {
         conversationIds: z.array(z.string()).optional(),
-        engine: z.enum(['auto', 'api', 'codex', 'claude', 'agent', 'local']).optional(),
-        autoApply: z.boolean().optional(),
+        customPrompt: z.string().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
-      try {
-        const res = await orbit.generateAiTriage(
-          args?.conversationIds,
-          args?.engine,
-          Boolean(args?.autoApply),
-        );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `AI (${res.engineUsed}) generated ${res.proposals.length} summary proposal(s).`,
-            },
-          ],
-          structuredContent: { ok: true, ...res },
-        };
-      } catch (err) {
-        return {
-          content: [{ type: 'text', text: (err as Error).message }],
-          structuredContent: { ok: false, error: (err as Error).message },
-        };
-      }
+      const res = await orbit.startAgentTriageSession(args?.conversationIds, args?.customPrompt);
+      return {
+        content: [{ type: 'text', text: res.ok ? 'Started' : res.error || 'Error' }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_agent_triage_status',
+    {
+      title: 'Get Antigravity Triage Session Status',
+      description: 'Polls live progress of the Antigravity summarization conversation and returns refreshed snapshot.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const res = await orbit.getAgentTriageStatus();
+      return {
+        content: [{ type: 'text', text: res.session.running ? 'running' : 'idle' }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_stop_agent_triage',
+    {
+      title: 'Stop Antigravity Triage Session Tracking',
+      description: 'Stops tracking the background Antigravity summarization session and archives it.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const res = await orbit.stopAgentTriageSession();
+      return {
+        content: [{ type: 'text', text: 'Stopped' }],
+        structuredContent: { ...res },
+      };
     },
   );
 
@@ -407,11 +490,12 @@ export function createOrbitServer(opts?: {
       description: 'Extracts bounded transcript snippets so the active Antigravity agent can summarize and apply back.',
       inputSchema: {
         conversationIds: z.array(z.string()).optional(),
+        extraInstruction: z.string().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
-      const res = orbit.buildAgentHandoffPrompt(args?.conversationIds);
+      const res = orbit.buildAgentHandoffPrompt(args?.conversationIds, args?.extraInstruction);
       return {
         content: [{ type: 'text', text: `Prepared ${res.count} transcript excerpt(s).` }],
         structuredContent: { ...res },
@@ -423,18 +507,18 @@ export function createOrbitServer(opts?: {
     server,
     'app_orbit_triage_start',
     {
-      title: 'Start Background Inline Triage',
-      description: 'Starts or appends to the server-side non-blocking summarization and auto-tagging job.',
+      title: 'Start Background Local Triage',
+      description: 'Starts or appends to the server-side non-blocking local rule tagging job.',
       inputSchema: {
         conversationIds: z.array(z.string()).optional(),
-        mode: z.enum(['ai', 'local']).optional(),
+        mode: z.enum(['local']).optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
       const res = orbit.startTriageJob({
         conversationIds: args?.conversationIds,
-        mode: args?.mode,
+        mode: 'local',
       });
       return {
         content: [{ type: 'text', text: res.ok ? 'Started' : res.error || 'Error' }],
@@ -483,18 +567,81 @@ export function createOrbitServer(opts?: {
 
   registerAppTool(
     server,
-    'app_orbit_test_ai',
+    'app_orbit_check_update',
     {
-      title: 'Test AI Connection',
-      description: 'Tests the currently configured AI API or CLI engine.',
+      title: 'Check Plugin Update',
+      description: 'Checks GitHub Releases for a newer version of antigravity-orbit.',
+      inputSchema: {
+        force: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = await orbit.checkForUpdate(Boolean(args?.force));
+      return {
+        content: [
+          {
+            type: 'text',
+            text: res.updateInfo.hasUpdate
+              ? `Update available: v${res.updateInfo.latestVersion}`
+              : `Up to date (v${res.updateInfo.currentVersion})`,
+          },
+        ],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_start_update',
+    {
+      title: 'Start One-Click Plugin Update',
+      description: 'Downloads, verifies SHA-256, backs up, and installs the latest antigravity-orbit bundle.',
       inputSchema: {},
       _meta: { ui: { visibility: ['app'] } },
     },
     async () => {
-      const res = await orbit.testAiConnection();
+      const res = await orbit.startPluginUpdate();
       return {
-        content: [{ type: 'text', text: res.message }],
+        content: [{ type: 'text', text: res.updateState.message || res.updateState.error || res.updateState.status }],
         structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_update_status',
+    {
+      title: 'Get Plugin Update Status',
+      description: 'Polls the active one-click update progress and completion status.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const res = orbit.getUpdateStatus();
+      return {
+        content: [{ type: 'text', text: res.updateState.status }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_relaunch',
+    {
+      title: 'Restart Antigravity',
+      description: 'Gracefully closes and relaunches Antigravity so newly installed plugin updates take effect.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const initiated = orbit.spawnApplyAndRestart();
+      return {
+        content: [{ type: 'text', text: initiated ? 'Relaunch initiated.' : 'Relaunch unavailable.' }],
+        structuredContent: { initiated },
       };
     },
   );
@@ -504,20 +651,11 @@ export function createOrbitServer(opts?: {
     'app_orbit_update_config',
     {
       title: 'Update Orbit Config',
-      description: 'Saves user naming preset, language, AI engine config, and project transition rules.',
+      description: 'Saves user naming preset, language, and project transition rules.',
       inputSchema: {
         lang: z.enum(['zh', 'en']).optional(),
         namingPreset: z.enum(['zh_bracket', 'en_bracket', 'none']).optional(),
         autoRewriteOnMove: z.boolean().optional(),
-        aiEngine: z.enum(['auto', 'api', 'codex', 'claude', 'agent', 'local']).optional(),
-        aiApi: z
-          .object({
-            protocol: z.enum(['openai', 'gemini', 'anthropic']),
-            baseUrl: z.string(),
-            apiKey: z.string(),
-            model: z.string(),
-          })
-          .optional(),
         transitionRules: z
           .array(
             z.object({

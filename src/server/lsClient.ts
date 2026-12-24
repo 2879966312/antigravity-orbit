@@ -157,3 +157,49 @@ export async function updateConversationLive(
   await callConversationService('UpdateConversation', { conversationId, annotations }, creds);
   return true;
 }
+
+export async function createConversation(
+  opts: {
+    title?: string;
+    model?: string;
+    tags?: string[];
+    prompt: string;
+  },
+  creds: LsCredentials | null = resolveLsCredentials(),
+): Promise<{ id: string }> {
+  if (!creds) {
+    throw new Error('Language Server credentials unavailable.');
+  }
+  const body: Record<string, unknown> = {
+    model: opts.model || 'flash',
+    prompt: [{ text: opts.prompt }],
+  };
+  if (opts.title) body.title = opts.title;
+  if (opts.tags?.length) body.tags = opts.tags;
+  const res = await callConversationService<{ id?: string; conversation?: { id?: string } }>(
+    'CreateConversation',
+    body,
+    creds,
+  );
+  const id = res.id || res.conversation?.id;
+  if (!id) {
+    throw new Error('CreateConversation returned no conversation ID.');
+  }
+  return { id };
+}
+
+export async function getConversationState(
+  conversationId: string,
+  creds: LsCredentials | null = resolveLsCredentials(),
+): Promise<{ runState: string }> {
+  if (!creds) {
+    throw new Error('Language Server credentials unavailable.');
+  }
+  const res = await callConversationService<{
+    state?: { runState?: string };
+    conversation?: { state?: { runState?: string } };
+  }>('GetConversation', { conversationId }, creds);
+  return {
+    runState: res.state?.runState || res.conversation?.state?.runState || 'RUN_STATE_IDLE',
+  };
+}
