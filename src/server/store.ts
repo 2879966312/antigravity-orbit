@@ -329,7 +329,13 @@ export class OrbitService {
   async generateAiTriage(
     conversationIds?: string[],
     engineOverride?: AiEngineId,
-  ): Promise<{ engineUsed: 'api' | 'codex' | 'claude'; proposals: TriageProposal[]; remainingCount: number }> {
+    autoApply = false,
+  ): Promise<{
+    engineUsed: 'api' | 'codex' | 'claude';
+    proposals: TriageProposal[];
+    remainingCount: number;
+    snapshot?: OrbitSnapshot;
+  }> {
     const config = this.stateStore.loadConfig();
     const convs = this.listConversations();
     const projects = this.listProjects(convs);
@@ -344,9 +350,24 @@ export class OrbitService {
       config,
       engineOverride,
     });
+
+    let snapshot: OrbitSnapshot | undefined;
+    if (autoApply && res.proposals.length > 0) {
+      const applied = await this.batchUpdateConversations(
+        res.proposals.map((p) => ({
+          conversationId: p.conversationId,
+          title: p.suggestedTitle,
+          summary: p.suggestedSummary,
+          tags: p.suggestedTags,
+        })),
+      );
+      snapshot = applied.snapshot;
+    }
+
     return {
       ...res,
       remainingCount: Math.max(0, targets.length - res.proposals.length),
+      ...(snapshot ? { snapshot } : {}),
     };
   }
 

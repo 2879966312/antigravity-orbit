@@ -94,7 +94,7 @@ export function createOrbitServer(opts?: {
   const orbit = new OrbitService(paths, stateStore);
 
   const server = new McpServer(
-    { name: 'antigravity-orbit', version: '1.0.1' },
+    { name: 'antigravity-orbit', version: '1.0.2' },
     { capabilities: { resources: {}, tools: {} } },
   );
 
@@ -370,12 +370,17 @@ export function createOrbitServer(opts?: {
       inputSchema: {
         conversationIds: z.array(z.string()).optional(),
         engine: z.enum(['auto', 'api', 'codex', 'claude', 'agent', 'local']).optional(),
+        autoApply: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
       try {
-        const res = await orbit.generateAiTriage(args?.conversationIds, args?.engine);
+        const res = await orbit.generateAiTriage(
+          args?.conversationIds,
+          args?.engine,
+          Boolean(args?.autoApply),
+        );
         return {
           content: [
             {

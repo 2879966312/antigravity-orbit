@@ -22,7 +22,7 @@ import { STRINGS } from './i18n.js';
 
 type NavFilter = 'all' | 'pinned' | 'unassigned' | 'archived' | string;
 
-const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.1' }, {});
+const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.2' }, {});
 const PAGE_SIZE = 60;
 
 const Ic = {
@@ -90,7 +90,32 @@ const Ic = {
       <rect width="6" height="16" x="16" y="4" rx="1" />
     </svg>
   ),
+  spin: (
+    <svg className="orbit-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2.4">
+      <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+    </svg>
+  ),
+  clock: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" strokeWidth="2">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </svg>
+  ),
+  check: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2.5">
+      <path d="M20 6 9 17l-5-5" />
+    </svg>
+  ),
+  alert: (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#dc2626" strokeWidth="2.2">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v5" />
+      <path d="M12 16h.01" />
+    </svg>
+  ),
 };
+
+type TriageItemState = 'queued' | 'running' | 'done' | 'error';
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<OrbitSnapshot | null>(null);
@@ -108,13 +133,15 @@ export default function App() {
   const [newProjName, setNewProjName] = useState('');
   const [tagPickerConvId, setTagPickerConvId] = useState<string | null>(null);
   const [customTagInput, setCustomTagInput] = useState('');
-  const [showTriage, setShowTriage] = useState(false);
-  const [triageTargetIds, setTriageTargetIds] = useState<string[] | undefined>(undefined);
-  const [proposals, setProposals] = useState<TriageProposal[]>([]);
-  const [remainingTriage, setRemainingTriage] = useState(0);
-  const [aiBusy, setAiBusy] = useState(false);
+  const [triageStates, setTriageStates] = useState<Record<string, TriageItemState>>({});
+  const [triageErrors, setTriageErrors] = useState<Record<string, string>>({});
+  const [triageStats, setTriageStats] = useState<{ running: boolean; done: number; total: number }>({
+    running: false,
+    done: 0,
+    total: 0,
+  });
   const [aiError, setAiError] = useState<string | null>(null);
-  const [batchBusy, setBatchBusy] = useState(false);
+  const [showLocalPromptBanner, setShowLocalPromptBanner] = useState(false);
   const [showRules, setShowRules] = useState(false);
   const [showRestartConfirm, setShowRestartConfirm] = useState(false);
   const [dragConvId, setDragConvId] = useState<string | null>(null);
@@ -131,19 +158,28 @@ export default function App() {
   const [aiTestMsg, setAiTestMsg] = useState<string | null>(null);
 
   const hydratedRef = useRef(false);
+  const pendingTriageQueueRef = useRef<string[]>([]);
+  const triageWorkerActiveRef = useRef(false);
+  const cancelTriageRef = useRef(false);
 
   const showFlash = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3800);
   };
 
-  const applyToolResult = (sc: Record<string, unknown> | undefined) => {
+  const applyToolResult = (
+    sc: Record<string, unknown> | undefined,
+    opts?: { syncDraftOps?: boolean },
+  ) => {
     if (!sc) return;
     if (sc.snapshot) {
+      const firstHydration = !hydratedRef.current;
       hydratedRef.current = true;
       const snap = sc.snapshot as OrbitSnapshot;
       setSnapshot(snap);
-      setDraftOps(snap.pendingOps || []);
+      if (firstHydration || opts?.syncDraftOps) {
+        setDraftOps(snap.pendingOps || []);
+      }
       setAiEngineForm(snap.config.aiEngine);
       setAiProtoForm(snap.config.aiApi.protocol);
       setAiUrlForm(snap.config.aiApi.baseUrl);
@@ -152,8 +188,6 @@ export default function App() {
     }
     if (sc.initialView === 'list' || sc.initialView === 'board') setView(sc.initialView);
     if (typeof sc.initialQuery === 'string' && sc.initialQuery) setQuery(sc.initialQuery);
-    if (Array.isArray(sc.proposals)) setProposals(sc.proposals as TriageProposal[]);
-    if (sc.openTriage) setShowTriage(true);
   };
 
   useEffect(() => {
@@ -287,7 +321,7 @@ export default function App() {
       arguments: { conversationId: conv.id, ...patch },
     });
     const sc = res.structuredContent as { mode?: string; snapshot?: OrbitSnapshot } | undefined;
-    applyToolResult(sc as Record<string, unknown>);
+    applyToolResult(sc as Record<string, unknown>, { syncDraftOps: sc?.mode !== 'live' });
     showFlash(sc?.mode === 'live' ? `✓ ${patch.title || conv.title}` : `Queued: ${conv.title}`);
   };
 
@@ -361,137 +395,27 @@ export default function App() {
     ]);
   };
 
-  const runLocalPreview = async (ids?: string[]) => {
-    setAiError(null);
-    const res = await mcpApp.callServerTool({
-      name: 'app_orbit_local_triage',
-      arguments: ids ? { conversationIds: ids } : {},
+  const stopInlineTriage = () => {
+    cancelTriageRef.current = true;
+    const queuedSet = new Set(pendingTriageQueueRef.current);
+    pendingTriageQueueRef.current = [];
+    setTriageStates((prev) => {
+      const next = { ...prev };
+      for (const id of queuedSet) {
+        if (next[id] === 'queued') delete next[id];
+      }
+      return next;
     });
-    const sc = res.structuredContent as { proposals?: TriageProposal[] } | undefined;
-    setProposals(sc?.proposals || []);
-    setRemainingTriage(0);
   };
 
-  const runAiTriage = async (ids?: string[]) => {
-    setAiBusy(true);
-    setAiError(null);
-    try {
-      const res = await mcpApp.callServerTool({
-        name: 'app_orbit_ai_triage',
-        arguments: ids ? { conversationIds: ids } : {},
-      });
-      const sc = res.structuredContent as {
-        ok?: boolean;
-        error?: string;
-        engineUsed?: string;
-        proposals?: TriageProposal[];
-        remainingCount?: number;
-      } | undefined;
-      if (!sc?.ok) {
-        setAiError(sc?.error || 'AI summarization failed.');
-      } else {
-        setProposals(sc.proposals || []);
-        setRemainingTriage(sc.remainingCount || 0);
-        showFlash(`✨ AI (${sc.engineUsed}) summarized ${sc.proposals?.length || 0} chat(s)`);
-      }
-    } catch (err) {
-      setAiError((err as Error).message);
-    } finally {
-      setAiBusy(false);
-    }
-  };
-
-  const openTriageModal = async (ids?: string[]) => {
-    setTriageTargetIds(ids);
-    setShowTriage(true);
-    setAiError(null);
-    const hasAi =
-      snapshot &&
-      (snapshot.aiStatus.hasApiConfig ||
-        snapshot.aiStatus.hasCodexCli ||
-        snapshot.aiStatus.hasClaudeCli) &&
-      snapshot.config.aiEngine !== 'local' &&
-      snapshot.config.aiEngine !== 'agent';
-    if (hasAi) {
-      await runAiTriage(ids);
-    } else {
-      await runLocalPreview(ids);
-    }
-  };
-
-  const applyProposal = async (p: TriageProposal) => {
-    const conv = effectiveConvs.find((c) => c.id === p.conversationId);
-    if (!conv) return;
-    await mutateConv(conv, {
-      title: p.suggestedTitle,
-      summary: p.suggestedSummary,
-      tags: p.suggestedTags,
-      ...(p.suggestArchive ? { archived: true } : {}),
-    });
-    if (p.suggestedProjectId && p.suggestedProjectId !== conv.projectId) {
-      stageProjectMove(
-        { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
-        p.suggestedProjectId,
-      );
-    }
-    setProposals((prev) => prev.filter((x) => x.conversationId !== p.conversationId));
-  };
-
-  // Single batch RPC — prevents N sequential DB reads & UI re-render OOM!
-  const applyAllProposals = async () => {
-    if (proposals.length === 0 || batchBusy) return;
-    setBatchBusy(true);
-    try {
-      const updates = proposals.map((p) => ({
-        conversationId: p.conversationId,
-        title: p.suggestedTitle,
-        summary: p.suggestedSummary,
-        tags: p.suggestedTags,
-        ...(p.suggestArchive ? { archived: true } : {}),
-      }));
-      const res = await mcpApp.callServerTool({
-        name: 'app_orbit_batch_update',
-        arguments: { updates },
-      });
-      const sc = res.structuredContent as {
-        liveCount?: number;
-        queuedCount?: number;
-        snapshot?: OrbitSnapshot;
-      } | undefined;
-
-      // Stage any suggested project moves in one functional update
-      let nextOps = sc?.snapshot?.pendingOps ? [...sc.snapshot.pendingOps] : [...draftOps];
-      for (const p of proposals) {
-        if (!p.suggestedProjectId) continue;
-        const conv = effectiveConvs.find((c) => c.id === p.conversationId);
-        if (conv && p.suggestedProjectId !== conv.projectId) {
-          nextOps = buildStagedMove(
-            nextOps,
-            { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
-            p.suggestedProjectId,
-          );
-        }
-      }
-      if (sc?.snapshot) {
-        setSnapshot(sc.snapshot);
-      }
-      setDraftOps(nextOps);
-      setProposals([]);
-      if (remainingTriage === 0) setShowTriage(false);
-      showFlash(`✓ Applied ${updates.length} items (live=${sc?.liveCount ?? 0})`);
-    } finally {
-      setBatchBusy(false);
-    }
-  };
-
-  const handoffToAgent = async () => {
+  const handoffToAgent = async (ids?: string[]) => {
     if (!canMessageHost) {
       setAiError('请在任意对话窗口的侧边栏（+ Orbit）打开，才能直接唤醒当前对话模型；或前往「规范与设置」填写 API Key / 使用本地 Codex CLI。');
       return;
     }
     const prep = await mcpApp.callServerTool({
       name: 'app_orbit_agent_handoff',
-      arguments: triageTargetIds ? { conversationIds: triageTargetIds } : {},
+      arguments: ids ? { conversationIds: ids } : {},
     });
     const sc = prep.structuredContent as { prompt?: string; count?: number } | undefined;
     if (!sc?.prompt) return;
@@ -499,8 +423,175 @@ export default function App() {
       role: 'user',
       content: [{ type: 'text', text: sc.prompt }],
     });
-    setShowTriage(false);
     showFlash(`已将 ${sc.count} 条对话摘要片段发给当前 Antigravity 模型总结并回写`);
+  };
+
+  // Non-blocking inline batch processing with per-row icons & automatic tag persistence
+  const startInlineTriage = async (ids?: string[], forceLocal = false) => {
+    if (!snapshot) return;
+    const targetIds = ids?.length
+      ? ids
+      : effectiveConvs.filter((c) => !c.archived && c.needsTriage).map((c) => c.id);
+
+    if (targetIds.length === 0) {
+      showFlash(s.allClean);
+      return;
+    }
+
+    if (!forceLocal && snapshot.config.aiEngine === 'agent') {
+      await handoffToAgent(targetIds);
+      return;
+    }
+
+    if (!forceLocal && snapshot.aiStatus.preferredEngine === 'local') {
+      setShowLocalPromptBanner(true);
+      return;
+    }
+
+    setShowLocalPromptBanner(false);
+    setAiError(null);
+    cancelTriageRef.current = false;
+
+    const existingSet = new Set(pendingTriageQueueRef.current);
+    const newlyQueued = targetIds.filter((id) => !existingSet.has(id));
+    pendingTriageQueueRef.current.push(...newlyQueued);
+
+    if (newlyQueued.length > 0) {
+      setTriageStates((prev) => {
+        const next = { ...prev };
+        for (const id of newlyQueued) next[id] = 'queued';
+        return next;
+      });
+      setTriageErrors((prev) => {
+        const next = { ...prev };
+        for (const id of newlyQueued) delete next[id];
+        return next;
+      });
+      setTriageStats((prev) => ({
+        running: true,
+        done: prev.running ? prev.done : 0,
+        total: (prev.running ? prev.total : 0) + newlyQueued.length,
+      }));
+    }
+
+    if (triageWorkerActiveRef.current) return;
+    triageWorkerActiveRef.current = true;
+
+    try {
+      while (pendingTriageQueueRef.current.length > 0 && !cancelTriageRef.current) {
+        const chunk = pendingTriageQueueRef.current.splice(0, 3);
+        setTriageStates((prev) => {
+          const next = { ...prev };
+          for (const id of chunk) next[id] = 'running';
+          return next;
+        });
+
+        try {
+          let returnedProposals: TriageProposal[] = [];
+          let nextSnap: OrbitSnapshot | undefined;
+          let engineLabel = 'local';
+
+          if (forceLocal) {
+            const localRes = await mcpApp.callServerTool({
+              name: 'app_orbit_local_triage',
+              arguments: { conversationIds: chunk },
+            });
+            const localSc = localRes.structuredContent as { proposals?: TriageProposal[] } | undefined;
+            returnedProposals = localSc?.proposals || [];
+            if (returnedProposals.length > 0) {
+              const batchRes = await mcpApp.callServerTool({
+                name: 'app_orbit_batch_update',
+                arguments: {
+                  updates: returnedProposals.map((p) => ({
+                    conversationId: p.conversationId,
+                    title: p.suggestedTitle,
+                    summary: p.suggestedSummary,
+                    tags: p.suggestedTags,
+                  })),
+                },
+              });
+              const batchSc = batchRes.structuredContent as { snapshot?: OrbitSnapshot } | undefined;
+              nextSnap = batchSc?.snapshot;
+            }
+          } else {
+            const aiRes = await mcpApp.callServerTool({
+              name: 'app_orbit_ai_triage',
+              arguments: { conversationIds: chunk, autoApply: true },
+            });
+            const aiSc = aiRes.structuredContent as {
+              ok?: boolean;
+              error?: string;
+              engineUsed?: string;
+              proposals?: TriageProposal[];
+              snapshot?: OrbitSnapshot;
+            } | undefined;
+            if (!aiSc?.ok) {
+              throw new Error(aiSc?.error || 'AI summarization failed.');
+            }
+            returnedProposals = aiSc.proposals || [];
+            nextSnap = aiSc.snapshot;
+            engineLabel = aiSc.engineUsed || 'ai';
+          }
+
+          if (nextSnap) {
+            applyToolResult({ snapshot: nextSnap });
+          }
+
+          // Stage suggested cross-project moves cleanly without touching annotation live updates
+          if (returnedProposals.length > 0) {
+            setDraftOps((prev) => {
+              let ops = [...prev];
+              for (const p of returnedProposals) {
+                if (!p.suggestedProjectId) continue;
+                const conv = snapshot.conversations.find((x) => x.id === p.conversationId);
+                if (conv && p.suggestedProjectId !== conv.projectId) {
+                  ops = buildStagedMove(
+                    ops,
+                    { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
+                    p.suggestedProjectId,
+                  );
+                }
+              }
+              return ops;
+            });
+          }
+
+          setTriageStates((prev) => {
+            const next = { ...prev };
+            for (const id of chunk) next[id] = 'done';
+            return next;
+          });
+          setTriageStats((prev) => ({
+            ...prev,
+            done: prev.done + chunk.length,
+          }));
+          if (pendingTriageQueueRef.current.length === 0) {
+            showFlash(`✨ ${engineLabel} 已完成总结并自动打标`);
+          }
+        } catch (err) {
+          const msg = (err as Error).message || 'AI request failed';
+          setAiError(msg);
+          setTriageStates((prev) => {
+            const next = { ...prev };
+            for (const id of chunk) next[id] = 'error';
+            for (const qid of pendingTriageQueueRef.current) {
+              if (next[qid] === 'queued') delete next[qid];
+            }
+            return next;
+          });
+          setTriageErrors((prev) => {
+            const next = { ...prev };
+            for (const id of chunk) next[id] = msg;
+            return next;
+          });
+          pendingTriageQueueRef.current = [];
+          break;
+        }
+      }
+    } finally {
+      triageWorkerActiveRef.current = false;
+      setTriageStats((prev) => ({ ...prev, running: false }));
+    }
   };
 
   const confirmRestartQueue = async () => {
@@ -508,7 +599,7 @@ export default function App() {
       name: 'app_orbit_save_queue',
       arguments: { ops: draftOps, startWatcher: true },
     });
-    applyToolResult(res.structuredContent as Record<string, unknown> | undefined);
+    applyToolResult(res.structuredContent as Record<string, unknown> | undefined, { syncDraftOps: true });
     showFlash(s.watcherReady);
   };
 
@@ -526,7 +617,7 @@ export default function App() {
       name: 'app_orbit_save_queue',
       arguments: { ops: [], startWatcher: false },
     });
-    applyToolResult(res.structuredContent as Record<string, unknown> | undefined);
+    applyToolResult(res.structuredContent as Record<string, unknown> | undefined, { syncDraftOps: true });
   };
 
   const updateConfig = async (patch: Partial<OrbitSnapshot['config']>) => {
@@ -592,15 +683,29 @@ export default function App() {
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-          <button className="pt-btn pt-btn-primary" onClick={() => openTriageModal()}>
-            {Ic.spark}
-            <span>{s.triageBtn}</span>
-            {untriagedCount > 0 && (
-              <span style={{ padding: '0 6px', borderRadius: 99, background: 'rgba(255,255,255,0.22)', fontSize: 11 }}>
-                {untriagedCount}
-              </span>
-            )}
-          </button>
+          {triageStats.running ? (
+            <div className="pt-pill" style={{ padding: '4px 10px', gap: 8, color: 'inherit' }}>
+              {Ic.spin}
+              <span>{s.triageRunningLabel} {triageStats.done}/{triageStats.total}</span>
+              <button
+                className="pt-btn pt-btn-secondary"
+                style={{ padding: '2px 8px', fontSize: 11 }}
+                onClick={stopInlineTriage}
+              >
+                {s.stopTriage}
+              </button>
+            </div>
+          ) : (
+            <button className="pt-btn pt-btn-primary" onClick={() => startInlineTriage()}>
+              {Ic.spark}
+              <span>{s.triageBtn}</span>
+              {untriagedCount > 0 && (
+                <span style={{ padding: '0 6px', borderRadius: 99, background: 'rgba(255,255,255,0.22)', fontSize: 11 }}>
+                  {untriagedCount}
+                </span>
+              )}
+            </button>
+          )}
 
           <input
             className="pt-input"
@@ -775,6 +880,38 @@ export default function App() {
         )}
 
         <main className="main-pane">
+          {showLocalPromptBanner && (
+            <div className="pt-card" style={{ padding: '10px 12px', marginBottom: 10, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, opacity: 0.88 }}>ℹ️ {s.noAiHint}</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button className="pt-btn pt-btn-primary" onClick={() => startInlineTriage(undefined, true)}>
+                  {s.localQuickBtn}
+                </button>
+                {canMessageHost && (
+                  <button className="pt-btn pt-btn-secondary" onClick={() => { setShowLocalPromptBanner(false); handoffToAgent(); }}>
+                    {s.engineAgent}
+                  </button>
+                )}
+                <button className="pt-btn pt-btn-secondary" onClick={() => { setShowLocalPromptBanner(false); setShowRules(true); }}>
+                  {s.openSettingsBtn}
+                </button>
+                <button className="pt-btn pt-btn-secondary" onClick={() => setShowLocalPromptBanner(false)}>
+                  {s.close}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {aiError && (
+            <div className="pt-card" style={{ padding: '8px 12px', marginBottom: 10, borderColor: '#dc2626', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+              <span>⚠️ {aiError}</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button className="pt-btn pt-btn-secondary" onClick={() => setShowRules(true)}>{s.openSettingsBtn}</button>
+                <button className="pt-btn pt-btn-secondary" onClick={() => setAiError(null)}>{s.close}</button>
+              </div>
+            </div>
+          )}
+
           {view === 'list' ? (
             <div className="pt-card" style={{ overflow: 'hidden' }}>
               {windowedConvs.length === 0 ? (
@@ -784,6 +921,8 @@ export default function App() {
                   {windowedConvs.map((c) => {
                     const origProj = snapshot.conversations.find((x) => x.id === c.id)?.projectId;
                     const moved = Boolean(origProj && origProj !== c.projectId);
+                    const rowState = triageStates[c.id];
+                    const rowErr = triageErrors[c.id];
                     return (
                       <div key={c.id}>
                         <div className="item-row">
@@ -824,10 +963,29 @@ export default function App() {
                                     setEditingConvId(c.id);
                                     setEditingConvValue(c.title);
                                   }}
-                                  style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'text' }}
+                                  style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500, cursor: 'text', minWidth: 0 }}
                                 >
-                                  {c.needsTriage && <span className="pt-dot" style={{ display: 'inline-block', marginRight: 6 }} />}
-                                  {c.title}
+                                  {rowState === 'running' ? (
+                                    <span className="row-status-badge" title={s.runningRowLabel}>{Ic.spin}</span>
+                                  ) : rowState === 'queued' ? (
+                                    <span className="row-status-badge" title={s.queuedLabel}>{Ic.clock}</span>
+                                  ) : rowState === 'done' ? (
+                                    <span className="row-status-badge" title={s.doneLabel}>{Ic.check}</span>
+                                  ) : rowState === 'error' ? (
+                                    <button
+                                      className="icon-btn"
+                                      style={{ padding: 0 }}
+                                      title={`${rowErr || 'Error'} · ${s.retryLabel}`}
+                                      onClick={() => startInlineTriage([c.id])}
+                                    >
+                                      {Ic.alert}
+                                    </button>
+                                  ) : (
+                                    c.needsTriage && <span className="pt-dot" />
+                                  )}
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {c.title}
+                                  </span>
                                 </div>
                                 <div style={{ fontSize: 11, opacity: 0.68, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                   {c.summary || s.noSummary}
@@ -836,8 +994,16 @@ export default function App() {
                             )}
                           </div>
 
-                          <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                            {c.tags.length > 0 ? (
+                          <div style={{ display: 'flex', gap: 4, flexShrink: 0, alignItems: 'center' }}>
+                            {rowState === 'running' ? (
+                              <span className="pt-pill" style={{ color: '#2563eb', borderColor: 'rgba(37,99,235,0.35)' }}>
+                                {Ic.spin} {s.runningRowLabel}
+                              </span>
+                            ) : rowState === 'queued' ? (
+                              <span className="pt-pill">
+                                {Ic.clock} {s.queuedLabel}
+                              </span>
+                            ) : c.tags.length > 0 ? (
                               c.tags.slice(0, 2).map((tg) => (
                                 <span key={tg} className="pt-pill">{tg}</span>
                               ))
@@ -845,7 +1011,7 @@ export default function App() {
                               <button
                                 className="pt-pill"
                                 style={{ cursor: 'pointer', color: 'var(--color-ring-primary, #2563eb)' }}
-                                onClick={() => openTriageModal([c.id])}
+                                onClick={() => startInlineTriage([c.id])}
                               >
                                 {Ic.spark} {s.quickTriage}
                               </button>
@@ -874,7 +1040,7 @@ export default function App() {
                           </span>
 
                           <div className="row-actions">
-                            <button className="icon-btn" title={s.quickTriage} onClick={() => openTriageModal([c.id])}>
+                            <button className="icon-btn" title={s.quickTriage} onClick={() => startInlineTriage([c.id])}>
                               {Ic.spark}
                             </button>
                             <button
@@ -1018,6 +1184,7 @@ export default function App() {
                       {colItems.map((c) => {
                         const origProj = snapshot.conversations.find((x) => x.id === c.id)?.projectId;
                         const moved = Boolean(origProj && origProj !== c.projectId);
+                        const cardState = triageStates[c.id];
                         return (
                           <div
                             key={c.id}
@@ -1038,7 +1205,10 @@ export default function App() {
                                 {Ic.pin(c.pinned)}
                               </button>
                               <div style={{ flex: 1, minWidth: 0 }}>
-                                <div style={{ fontSize: 12, fontWeight: 500, lineHeight: 1.35 }}>{c.title}</div>
+                                <div style={{ fontSize: 12, fontWeight: 500, lineHeight: 1.35, display: 'flex', alignItems: 'center', gap: 5 }}>
+                                  {cardState === 'running' ? Ic.spin : cardState === 'queued' ? Ic.clock : cardState === 'done' ? Ic.check : cardState === 'error' ? Ic.alert : null}
+                                  <span>{c.title}</span>
+                                </div>
                                 {c.summary && (
                                   <div style={{ fontSize: 11, opacity: 0.68, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                     {c.summary}
@@ -1047,9 +1217,13 @@ export default function App() {
                               </div>
                             </div>
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 6, fontSize: 11, opacity: 0.72 }}>
-                              <span>{c.tags.slice(0, 2).join(' · ') || c.lastModifiedTime.slice(5, 10)}</span>
+                              <span>
+                                {cardState === 'running'
+                                  ? s.runningRowLabel
+                                  : c.tags.slice(0, 2).join(' · ') || c.lastModifiedTime.slice(5, 10)}
+                              </span>
                               <div className="row-actions">
-                                <button className="icon-btn" onClick={() => openTriageModal([c.id])}>{Ic.spark}</button>
+                                <button className="icon-btn" onClick={() => startInlineTriage([c.id])}>{Ic.spark}</button>
                                 <button className="icon-btn" onClick={() => mutateConv(c, { archived: true })}>{Ic.arch}</button>
                               </div>
                             </div>
@@ -1121,109 +1295,6 @@ export default function App() {
           </button>
         </div>
       </footer>
-
-      {/* Smart Triage Modal */}
-      {showTriage && (
-        <div className="modal-backdrop">
-          <div className="modal-box">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-              <div>
-                <div style={{ fontSize: 14, fontWeight: 600 }}>{s.triageTitle}</div>
-                <div style={{ fontSize: 11, opacity: 0.72, marginTop: 2 }}>{s.triageSub}</div>
-              </div>
-              <button className="pt-btn pt-btn-secondary" onClick={() => setShowTriage(false)}>
-                {s.close}
-              </button>
-            </div>
-
-            <div className="pt-well" style={{ padding: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                <span className="pt-pill">
-                  <span className={`pt-dot ${aiStatus.preferredEngine !== 'local' ? 'green' : ''}`} />
-                  {aiEngineBadge}
-                </span>
-                <button
-                  className="pt-btn pt-btn-primary"
-                  disabled={aiBusy || aiStatus.preferredEngine === 'local'}
-                  onClick={() => runAiTriage(triageTargetIds)}
-                >
-                  {Ic.spark} {aiBusy ? s.runningAi : s.runAiBtn}
-                </button>
-                <button
-                  className="pt-btn pt-btn-secondary"
-                  disabled={aiBusy}
-                  onClick={() => runLocalPreview(triageTargetIds)}
-                >
-                  {s.engineLocal}
-                </button>
-                {canMessageHost && (
-                  <button className="pt-btn pt-btn-secondary" disabled={aiBusy} onClick={handoffToAgent}>
-                    {s.engineAgent}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {aiStatus.preferredEngine === 'local' && (
-              <div className="pt-well" style={{ padding: 8, fontSize: 11, opacity: 0.85 }}>
-                ℹ️ {s.noAiHint}
-              </div>
-            )}
-
-            {aiError && (
-              <div className="pt-well" style={{ padding: 8, fontSize: 11, borderColor: '#dc2626', color: '#dc2626' }}>
-                ⚠️ {aiError}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340, overflowY: 'auto' }}>
-              {aiBusy ? (
-                <div style={{ padding: 36, textAlign: 'center', opacity: 0.75 }}>{s.runningAi}</div>
-              ) : proposals.length === 0 ? (
-                <div style={{ padding: 32, textAlign: 'center', opacity: 0.7 }}>{s.allClean}</div>
-              ) : (
-                proposals.map((p) => (
-                  <div key={p.conversationId} className="pt-well" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 11, opacity: 0.65, textDecoration: 'line-through', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {p.originalTitle}
-                      </span>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="pt-pill">{p.sourceEngine}</span>
-                        <button className="pt-btn pt-btn-primary" onClick={() => applyProposal(p)}>
-                          {s.adoptOne}
-                        </button>
-                      </div>
-                    </div>
-                    <div style={{ fontWeight: 600, fontSize: 12 }}>→ {p.suggestedTitle}</div>
-                    <div style={{ fontSize: 11, opacity: 0.82 }}>{p.suggestedSummary}</div>
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
-                      {p.suggestedTags.map((tg) => (
-                        <span key={tg} className="pt-pill">{tg}</span>
-                      ))}
-                      {p.suggestedProjectId && (
-                        <span className="pt-pill">→ {projectNameOf(p.suggestedProjectId)}</span>
-                      )}
-                      {p.suggestArchive && <span className="pt-pill">{s.suggestArch}</span>}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {proposals.length > 0 && !aiBusy && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 11, opacity: 0.7 }}>
-                  {remainingTriage > 0 ? `本批 ${proposals.length} 条，还有 ${remainingTriage} 条待下一批` : ''}
-                </span>
-                <button className="pt-btn pt-btn-primary" disabled={batchBusy} onClick={applyAllProposals}>
-                  {batchBusy ? '...' : `${s.adoptAll} (${proposals.length})`}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* Apply & Restart Confirm Modal */}
       {showRestartConfirm && (
@@ -1318,6 +1389,7 @@ export default function App() {
                   <option value="claude" disabled={!aiStatus.hasClaudeCli}>
                     Claude CLI {aiStatus.hasClaudeCli ? '(Ready)' : '(Not Found)'}
                   </option>
+                  <option value="agent">Active Antigravity Agent</option>
                   <option value="local">Offline Rules Only</option>
                 </select>
                 <button

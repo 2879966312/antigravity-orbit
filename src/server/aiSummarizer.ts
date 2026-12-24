@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { formatTitleWithPreset } from '../shared/naming.js';
+import { analyzeConversationLocally, formatTitleWithPreset } from '../shared/naming.js';
 import type {
   AiCapabilityStatus,
   AiEngineId,
@@ -448,20 +448,24 @@ export async function summarizeConversationsWithAi(params: {
 
   const proposals: TriageProposal[] = items.map(({ conv, excerpt }) => {
     const row = byId.get(conv.id);
-    const rawTitle = typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : conv.title;
+    const localFallback = analyzeConversationLocally(conv, projects, config);
+    const rawTitle = typeof row?.title === 'string' && row.title.trim() ? row.title.trim() : localFallback.suggestedTitle;
     const suggestedTitle = formatTitleWithPreset(rawTitle, config.namingPreset);
     const suggestedSummary =
       typeof row?.summary === 'string' && row.summary.trim()
         ? row.summary.trim()
-        : excerpt.slice(0, 90);
-    const suggestedTags = Array.isArray(row?.tags)
+        : (excerpt.slice(0, 90) || localFallback.suggestedSummary);
+    const aiTags = Array.isArray(row?.tags)
       ? row!.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 3)
-      : conv.tags;
+      : [];
+    const suggestedTags = aiTags.length > 0
+      ? aiTags
+      : (localFallback.suggestedTags.length > 0 ? localFallback.suggestedTags : [config.lang === 'en' ? 'General' : '整理']);
     const candidateProj = typeof row?.projectId === 'string' ? row.projectId : undefined;
     const suggestedProjectId =
       candidateProj && validProjectIds.has(candidateProj) && candidateProj !== conv.projectId
         ? candidateProj
-        : undefined;
+        : localFallback.suggestedProjectId;
 
     return {
       conversationId: conv.id,

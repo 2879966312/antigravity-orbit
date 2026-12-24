@@ -91,6 +91,27 @@ body {
   background: #f59e0b;
 }
 
+.orbit-spin {
+  animation: orbit-spin 0.9s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.row-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .pt-dot.green {
   background: #16a34a;
 }
