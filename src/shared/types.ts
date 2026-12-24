@@ -129,6 +129,31 @@ export interface UndoBatch {
   }>;
 }
 
+export interface TriageSuggestedMove {
+  conversationId: string;
+  suggestedProjectId: string;
+  suggestedTitle: string;
+  suggestedSummary: string;
+  suggestedTags: string[];
+}
+
+export interface TriageJobState {
+  jobId: string;
+  running: boolean;
+  cancelRequested: boolean;
+  mode: 'ai' | 'local';
+  engineLabel: string;
+  total: number;
+  completed: number;
+  queuedIds: string[];
+  activeIds: string[];
+  doneIds: string[];
+  failed: Record<string, string>;
+  suggestedMoves: TriageSuggestedMove[];
+  lastError: string | null;
+  updatedAt: number;
+}
+
 export interface OrbitSnapshot {
   config: OrbitConfig;
   lsConnected: boolean;

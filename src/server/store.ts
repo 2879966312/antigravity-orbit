@@ -17,6 +17,7 @@ import type {
   OrbitProject,
   OrbitSnapshot,
   PendingOp,
+  TriageJobState,
   TriageProposal,
 } from '../shared/types.js';
 import {
@@ -56,6 +57,8 @@ export interface BatchConvUpdateItem {
 }
 
 export class OrbitService {
+  private triageJob: TriageJobState | null = null;
+
   constructor(
     readonly paths: GeminiPaths,
     readonly stateStore: OrbitStateStore,
@@ -397,6 +400,173 @@ export class OrbitService {
   async testAiConnection(): Promise<{ ok: boolean; message: string }> {
     const config = this.stateStore.loadConfig();
     return testAiEngineConnection(config);
+  }
+
+  startTriageJob(opts: { conversationIds?: string[]; mode?: 'ai' | 'local' }): {
+    ok: boolean;
+    error?: string;
+    job: TriageJobState | null;
+  } {
+    const config = this.stateStore.loadConfig();
+    const status = getAiCapabilityStatus(config);
+    const mode: 'ai' | 'local' = opts.mode === 'local' ? 'local' : 'ai';
+
+    if (mode === 'ai' && status.preferredEngine === 'local') {
+      return { ok: false, error: 'NO_AI_ENGINE', job: this.triageJob };
+    }
+
+    const convs = this.listConversations();
+    const targets = opts.conversationIds?.length
+      ? opts.conversationIds
+      : convs.filter((c) => !c.archived && c.needsTriage).map((c) => c.id);
+
+    if (targets.length === 0) {
+      return { ok: true, job: this.triageJob };
+    }
+
+    if (this.triageJob && this.triageJob.running) {
+      const seen = new Set([
+        ...this.triageJob.queuedIds,
+        ...this.triageJob.activeIds,
+        ...this.triageJob.doneIds,
+      ]);
+      const added = targets.filter((id) => !seen.has(id));
+      if (added.length > 0) {
+        this.triageJob.queuedIds.push(...added);
+        this.triageJob.total += added.length;
+        this.triageJob.updatedAt = Date.now();
+      }
+      return { ok: true, job: { ...this.triageJob } };
+    }
+
+    const jobId = `job-${Date.now()}`;
+    this.triageJob = {
+      jobId,
+      running: true,
+      cancelRequested: false,
+      mode,
+      engineLabel: mode === 'local' ? 'local' : status.preferredEngine,
+      total: targets.length,
+      completed: 0,
+      queuedIds: [...targets],
+      activeIds: [],
+      doneIds: [],
+      failed: {},
+      suggestedMoves: [],
+      lastError: null,
+      updatedAt: Date.now(),
+    };
+
+    void this.runTriageJobWorker(jobId);
+    return { ok: true, job: { ...this.triageJob } };
+  }
+
+  getTriageJobStatus(sinceUpdatedAt = 0): {
+    job: TriageJobState | null;
+    changed: boolean;
+    snapshot?: OrbitSnapshot;
+  } {
+    if (!this.triageJob) {
+      return { job: null, changed: false };
+    }
+    const changed = this.triageJob.updatedAt > sinceUpdatedAt;
+    const jobCopy: TriageJobState = {
+      ...this.triageJob,
+      queuedIds: [...this.triageJob.queuedIds],
+      activeIds: [...this.triageJob.activeIds],
+      doneIds: [...this.triageJob.doneIds],
+      failed: { ...this.triageJob.failed },
+      suggestedMoves: [...this.triageJob.suggestedMoves],
+    };
+    return changed
+      ? { job: jobCopy, changed: true, snapshot: this.getSnapshot() }
+      : { job: jobCopy, changed: false };
+  }
+
+  stopTriageJob(): { job: TriageJobState | null } {
+    if (!this.triageJob) return { job: null };
+    this.triageJob.cancelRequested = true;
+    this.triageJob.queuedIds = [];
+    this.triageJob.updatedAt = Date.now();
+    return { job: { ...this.triageJob } };
+  }
+
+  private async runTriageJobWorker(jobId: string): Promise<void> {
+    try {
+      while (
+        this.triageJob &&
+        this.triageJob.jobId === jobId &&
+        !this.triageJob.cancelRequested &&
+        this.triageJob.queuedIds.length > 0
+      ) {
+        const config = this.stateStore.loadConfig();
+        const status = getAiCapabilityStatus(config);
+        const chunkSize =
+          this.triageJob.mode === 'local'
+            ? 8
+            : status.preferredEngine === 'api'
+              ? 4
+              : 2;
+
+        const chunk = this.triageJob.queuedIds.splice(0, chunkSize);
+        this.triageJob.activeIds = chunk;
+        this.triageJob.updatedAt = Date.now();
+
+        try {
+          let proposals: TriageProposal[] = [];
+          if (this.triageJob.mode === 'local') {
+            proposals = this.generateLocalTriage(chunk);
+            if (proposals.length > 0) {
+              await this.batchUpdateConversations(
+                proposals.map((p) => ({
+                  conversationId: p.conversationId,
+                  title: p.suggestedTitle,
+                  summary: p.suggestedSummary,
+                  tags: p.suggestedTags,
+                })),
+              );
+            }
+          } else {
+            const res = await this.generateAiTriage(chunk, undefined, true);
+            proposals = res.proposals;
+            this.triageJob.engineLabel = res.engineUsed;
+          }
+
+          if (!this.triageJob || this.triageJob.jobId !== jobId) break;
+          for (const p of proposals) {
+            if (p.suggestedProjectId) {
+              this.triageJob.suggestedMoves.push({
+                conversationId: p.conversationId,
+                suggestedProjectId: p.suggestedProjectId,
+                suggestedTitle: p.suggestedTitle,
+                suggestedSummary: p.suggestedSummary,
+                suggestedTags: p.suggestedTags,
+              });
+            }
+          }
+          this.triageJob.doneIds.push(...chunk);
+          this.triageJob.completed += chunk.length;
+          this.triageJob.activeIds = [];
+          this.triageJob.updatedAt = Date.now();
+        } catch (err) {
+          const msg = (err as Error).message || 'AI request failed';
+          if (this.triageJob && this.triageJob.jobId === jobId) {
+            for (const id of chunk) this.triageJob.failed[id] = msg;
+            this.triageJob.lastError = msg;
+            this.triageJob.activeIds = [];
+            this.triageJob.queuedIds = [];
+            this.triageJob.updatedAt = Date.now();
+          }
+          break;
+        }
+      }
+    } finally {
+      if (this.triageJob && this.triageJob.jobId === jobId) {
+        this.triageJob.running = false;
+        this.triageJob.activeIds = [];
+        this.triageJob.updatedAt = Date.now();
+      }
+    }
   }
 
   computeMovePreviewTitle(conversationId: string, targetProjectName: string): string {

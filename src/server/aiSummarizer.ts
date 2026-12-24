@@ -1,7 +1,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { analyzeConversationLocally, formatTitleWithPreset } from '../shared/naming.js';
 import type {
   AiCapabilityStatus,
@@ -20,6 +23,77 @@ interface DetectedCli {
 }
 
 let cachedCli: { val: DetectedCli; at: number } | null = null;
+let cachedProxy: { val: string | null; at: number } | null = null;
+
+function normalizeProxyUrl(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  // Windows ProxyServer can be "http=127.0.0.1:7890;https=127.0.0.1:7890"
+  if (s.includes('=')) {
+    const parts = s.split(';').map((p) => p.trim());
+    const httpsEntry = parts.find((p) => p.toLowerCase().startsWith('https='));
+    const httpEntry = parts.find((p) => p.toLowerCase().startsWith('http='));
+    const picked = httpsEntry || httpEntry || parts[0] || '';
+    s = picked.includes('=') ? picked.slice(picked.indexOf('=') + 1).trim() : picked;
+  }
+  if (!s) return null;
+  if (!/^[a-z]+:\/\//i.test(s)) s = `http://${s}`;
+  return s;
+}
+
+export function detectSystemProxyUrl(): string | null {
+  const envProxy =
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy;
+  if (envProxy?.trim()) return normalizeProxyUrl(envProxy);
+
+  const now = Date.now();
+  if (cachedProxy && now - cachedProxy.at < 30_000) return cachedProxy.val;
+
+  let detected: string | null = null;
+  if (process.platform === 'win32') {
+    try {
+      const regKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+      const enRes = spawnSync('reg.exe', ['query', regKey, '/v', 'ProxyEnable'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 1500,
+      });
+      const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(enRes.stdout || '');
+      if (enabled) {
+        const srvRes = spawnSync('reg.exe', ['query', regKey, '/v', 'ProxyServer'], {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 1500,
+        });
+        const match = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(srvRes.stdout || '');
+        if (match?.[1]) detected = normalizeProxyUrl(match[1]);
+      }
+    } catch {
+      // ignore registry query error
+    }
+  }
+
+  cachedProxy = { val: detected, at: now };
+  return detected;
+}
+
+function buildCliEnv(): NodeJS.ProcessEnv {
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete cleanEnv.ELECTRON_RUN_AS_NODE;
+  const proxy = detectSystemProxyUrl();
+  if (proxy) {
+    if (!cleanEnv.HTTP_PROXY && !cleanEnv.http_proxy) cleanEnv.HTTP_PROXY = proxy;
+    if (!cleanEnv.HTTPS_PROXY && !cleanEnv.https_proxy) cleanEnv.HTTPS_PROXY = proxy;
+    if (!cleanEnv.ALL_PROXY && !cleanEnv.all_proxy) cleanEnv.ALL_PROXY = proxy;
+    if (!cleanEnv.NO_PROXY && !cleanEnv.no_proxy) cleanEnv.NO_PROXY = '127.0.0.1,localhost';
+  }
+  return cleanEnv;
+}
 
 function findExecutable(names: string[], extraPaths: string[]): string | undefined {
   for (const p of extraPaths) {
@@ -194,84 +268,188 @@ function extractJsonArrayFromText(raw: string): Array<Record<string, unknown>> {
   return parsed as Array<Record<string, unknown>>;
 }
 
+function postJsonRequest(
+  urlStr: string,
+  headers: Record<string, string>,
+  payload: unknown,
+  timeoutMs = 45_000,
+): Promise<{ status: number; bodyText: string }> {
+  const target = new URL(urlStr);
+  const isLocalHost =
+    target.hostname === 'localhost' ||
+    target.hostname === '127.0.0.1' ||
+    target.hostname === '::1';
+  const proxyUrl = isLocalHost ? null : detectSystemProxyUrl();
+  const bodyStr = JSON.stringify(payload);
+  const reqHeaders = {
+    ...headers,
+    'Content-Type': 'application/json',
+    'Content-Length': String(Buffer.byteLength(bodyStr)),
+  };
+
+  if (!proxyUrl || !proxyUrl.startsWith('http://')) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(urlStr, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: reqHeaders,
+      body: bodyStr,
+    })
+      .then(async (res) => ({ status: res.status, bodyText: await res.text() }))
+      .finally(() => clearTimeout(timer));
+  }
+
+  // Tunnel HTTPS or forward HTTP through detected Windows/HTTP proxy
+  const proxy = new URL(proxyUrl);
+  const proxyPort = Number(proxy.port) || 80;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error(`API request timed out after ${timeoutMs / 1000}s`)));
+    }, timeoutMs);
+
+    if (target.protocol === 'http:') {
+      const req = http.request(
+        {
+          host: proxy.hostname,
+          port: proxyPort,
+          method: 'POST',
+          path: urlStr,
+          headers: { ...reqHeaders, Host: target.host },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c.toString('utf8'); });
+          res.on('end', () => finish(() => resolve({ status: res.statusCode || 0, bodyText: data })));
+        },
+      );
+      req.on('error', (err) => finish(() => reject(err)));
+      req.write(bodyStr);
+      req.end();
+      return;
+    }
+
+    const targetPort = Number(target.port) || 443;
+    const connectReq = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+    });
+    connectReq.on('error', (err) => finish(() => reject(err)));
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        finish(() => reject(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`)));
+        return;
+      }
+      const tlsSock = tls.connect({ socket, servername: target.hostname });
+      const req = https.request(
+        urlStr,
+        {
+          method: 'POST',
+          headers: reqHeaders,
+          agent: false,
+          createConnection: () => tlsSock,
+        },
+        (resp) => {
+          let data = '';
+          resp.on('data', (c) => { data += c.toString('utf8'); });
+          resp.on('end', () => finish(() => resolve({ status: resp.statusCode || 0, bodyText: data })));
+        },
+      );
+      req.on('error', (err) => finish(() => reject(err)));
+      req.write(bodyStr);
+      req.end();
+    });
+    connectReq.end();
+  });
+}
+
 async function callDirectApi(
   api: NonNullable<ReturnType<typeof resolveEffectiveApiConfig>>,
   prompt: string,
 ): Promise<string> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 45_000);
-  try {
-    const base = api.baseUrl.replace(/\/+$/, '');
-    if (api.protocol === 'gemini') {
-      const url = `${base}/models/${encodeURIComponent(api.model)}:generateContent?key=${encodeURIComponent(api.apiKey)}`;
-      const res = await fetch(url, {
-        method: 'POST',
-        signal: ctrl.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.2 },
-        }),
-      });
-      if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    }
-
-    if (api.protocol === 'anthropic') {
-      const url = base.endsWith('/messages') ? base : `${base}/messages`;
-      const res = await fetch(url, {
-        method: 'POST',
-        signal: ctrl.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': api.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: api.model,
-          max_tokens: 1500,
-          temperature: 0.2,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-      });
-      if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const data = (await res.json()) as { content?: Array<{ text?: string }> };
-      return data.content?.map((c) => c.text || '').join('') || '';
-    }
-
-    // OpenAI-compatible
-    const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-    const res = await fetch(url, {
-      method: 'POST',
-      signal: ctrl.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${api.apiKey}`,
+  const base = api.baseUrl.replace(/\/+$/, '');
+  if (api.protocol === 'gemini') {
+    const url = `${base}/models/${encodeURIComponent(api.model)}:generateContent?key=${encodeURIComponent(api.apiKey)}`;
+    const res = await postJsonRequest(
+      url,
+      {},
+      {
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2 },
       },
-      body: JSON.stringify({
+      45_000,
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Gemini HTTP ${res.status}: ${res.bodyText.slice(0, 200)}`);
+    }
+    const data = JSON.parse(res.bodyText) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  if (api.protocol === 'anthropic') {
+    const url = base.endsWith('/messages') ? base : `${base}/messages`;
+    const res = await postJsonRequest(
+      url,
+      {
+        'x-api-key': api.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      {
         model: api.model,
+        max_tokens: 1500,
         temperature: 0.2,
         messages: [{ role: 'user', content: prompt }],
-      }),
-    });
-    if (!res.ok) throw new Error(`OpenAI API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    return data.choices?.[0]?.message?.content || '';
-  } finally {
-    clearTimeout(timer);
+      },
+      45_000,
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Anthropic HTTP ${res.status}: ${res.bodyText.slice(0, 200)}`);
+    }
+    const data = JSON.parse(res.bodyText) as { content?: Array<{ text?: string }> };
+    return data.content?.map((c) => c.text || '').join('') || '';
   }
+
+  // OpenAI-compatible
+  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+  const res = await postJsonRequest(
+    url,
+    { Authorization: `Bearer ${api.apiKey}` },
+    {
+      model: api.model,
+      temperature: 0.2,
+      messages: [{ role: 'user', content: prompt }],
+    },
+    45_000,
+  );
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`OpenAI API HTTP ${res.status}: ${res.bodyText.slice(0, 200)}`);
+  }
+  const data = JSON.parse(res.bodyText) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  return data.choices?.[0]?.message?.content || '';
 }
 
-function runCodexCliPrompt(codexPath: string, prompt: string, timeoutMs = 60_000): Promise<string> {
+function runCodexCliPrompt(codexPath: string, prompt: string, timeoutMs = 90_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const outFile = path.join(os.tmpdir(), `orbit-codex-${process.pid}-${Date.now()}.txt`);
     const args = [
       'exec',
+      '--ignore-user-config',
+      '--ignore-rules',
+      '--no-subagents',
       '--ephemeral',
       '--skip-git-repo-check',
       '--sandbox',
@@ -282,8 +460,7 @@ function runCodexCliPrompt(codexPath: string, prompt: string, timeoutMs = 60_000
       outFile,
       '-',
     ];
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const cleanEnv = buildCliEnv();
 
     const child = spawn(codexPath, args, {
       cwd: os.tmpdir(),
@@ -350,10 +527,9 @@ function runCodexCliPrompt(codexPath: string, prompt: string, timeoutMs = 60_000
   });
 }
 
-function runClaudeCliPrompt(claudePath: string, prompt: string, timeoutMs = 60_000): Promise<string> {
+function runClaudeCliPrompt(claudePath: string, prompt: string, timeoutMs = 90_000): Promise<string> {
   return new Promise((resolve, reject) => {
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const cleanEnv = buildCliEnv();
     const child = spawn(claudePath, ['-p', '--output-format', 'text'], {
       cwd: os.tmpdir(),
       stdio: ['pipe', 'pipe', 'pipe'],

@@ -16,13 +16,13 @@ import type {
   OrbitProject,
   OrbitSnapshot,
   PendingOp,
-  TriageProposal,
+  TriageJobState,
 } from '../shared/types.js';
 import { STRINGS } from './i18n.js';
 
 type NavFilter = 'all' | 'pinned' | 'unassigned' | 'archived' | string;
 
-const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.2' }, {});
+const mcpApp = new McpApp({ name: 'Orbit', version: '1.0.3' }, {});
 const PAGE_SIZE = 60;
 
 const Ic = {
@@ -158,9 +158,14 @@ export default function App() {
   const [aiTestMsg, setAiTestMsg] = useState<string | null>(null);
 
   const hydratedRef = useRef(false);
-  const pendingTriageQueueRef = useRef<string[]>([]);
-  const triageWorkerActiveRef = useRef(false);
-  const cancelTriageRef = useRef(false);
+  const snapshotRef = useRef<OrbitSnapshot | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const lastJobUpdatedAtRef = useRef(0);
+  const appliedSuggestedMovesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
 
   const showFlash = (msg: string) => {
     setToast(msg);
@@ -214,7 +219,27 @@ export default function App() {
           // wait for ontoolresult
         }
       }
+      // Resume live progress if server triage job is already running
+      try {
+        const stRes = await mcpApp.callServerTool({
+          name: 'app_orbit_triage_status',
+          arguments: { sinceUpdatedAt: 0 },
+        });
+        const sc = stRes.structuredContent as { job?: TriageJobState | null; snapshot?: OrbitSnapshot } | undefined;
+        if (sc?.job) {
+          syncJobToUi(sc.job, sc.snapshot);
+          if (sc.job.running) ensurePolling();
+        }
+      } catch {
+        // ignore
+      }
     });
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
   }, []);
 
   const lang = snapshot?.config.lang ?? 'zh';
@@ -395,17 +420,102 @@ export default function App() {
     ]);
   };
 
-  const stopInlineTriage = () => {
-    cancelTriageRef.current = true;
-    const queuedSet = new Set(pendingTriageQueueRef.current);
-    pendingTriageQueueRef.current = [];
-    setTriageStates((prev) => {
-      const next = { ...prev };
-      for (const id of queuedSet) {
-        if (next[id] === 'queued') delete next[id];
+  const clearPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  const syncJobToUi = (job: TriageJobState | null | undefined, nextSnap?: OrbitSnapshot) => {
+    if (nextSnap) {
+      applyToolResult({ snapshot: nextSnap });
+      snapshotRef.current = nextSnap;
+    }
+    if (!job) return;
+    lastJobUpdatedAtRef.current = Math.max(lastJobUpdatedAtRef.current, job.updatedAt || 0);
+
+    const nextStates: Record<string, TriageItemState> = {};
+    for (const id of job.queuedIds) nextStates[id] = 'queued';
+    for (const id of job.activeIds) nextStates[id] = 'running';
+    for (const id of job.doneIds) nextStates[id] = 'done';
+    for (const id of Object.keys(job.failed)) nextStates[id] = 'error';
+
+    setTriageStates(nextStates);
+    setTriageErrors(job.failed);
+    setTriageStats({ running: job.running, done: job.completed, total: job.total });
+    if (job.lastError) setAiError(job.lastError);
+
+    const snapForMove = nextSnap || snapshotRef.current;
+    if (snapForMove && job.suggestedMoves.length > 0) {
+      const pendingNewMoves = job.suggestedMoves.filter(
+        (m) => !appliedSuggestedMovesRef.current.has(`${job.jobId}:${m.conversationId}`),
+      );
+      if (pendingNewMoves.length > 0) {
+        for (const m of pendingNewMoves) {
+          appliedSuggestedMovesRef.current.add(`${job.jobId}:${m.conversationId}`);
+        }
+        setDraftOps((prev) => {
+          let ops = [...prev];
+          for (const m of pendingNewMoves) {
+            const conv = snapForMove.conversations.find((x) => x.id === m.conversationId);
+            if (conv && m.suggestedProjectId && m.suggestedProjectId !== conv.projectId) {
+              ops = buildStagedMove(
+                ops,
+                { ...conv, title: m.suggestedTitle, summary: m.suggestedSummary, tags: m.suggestedTags },
+                m.suggestedProjectId,
+              );
+            }
+          }
+          return ops;
+        });
       }
-      return next;
-    });
+    }
+
+    if (!job.running) {
+      clearPolling();
+      if (job.completed > 0 && !job.lastError && !job.cancelRequested) {
+        showFlash(`✨ ${job.engineLabel} 已完成 ${job.completed} 条总结并自动打标`);
+      }
+    }
+  };
+
+  const pollTriageStatusOnce = async () => {
+    try {
+      const res = await mcpApp.callServerTool({
+        name: 'app_orbit_triage_status',
+        arguments: { sinceUpdatedAt: lastJobUpdatedAtRef.current },
+      });
+      const sc = res.structuredContent as {
+        job?: TriageJobState | null;
+        changed?: boolean;
+        snapshot?: OrbitSnapshot;
+      } | undefined;
+      if (sc?.job) {
+        syncJobToUi(sc.job, sc.changed ? sc.snapshot : undefined);
+      } else {
+        clearPolling();
+      }
+    } catch {
+      // ignore transient poll hiccup
+    }
+  };
+
+  const ensurePolling = () => {
+    if (pollTimerRef.current !== null) return;
+    pollTimerRef.current = window.setInterval(() => {
+      void pollTriageStatusOnce();
+    }, 1000);
+  };
+
+  const stopInlineTriage = async () => {
+    try {
+      const res = await mcpApp.callServerTool({ name: 'app_orbit_triage_stop', arguments: {} });
+      const sc = res.structuredContent as { job?: TriageJobState | null } | undefined;
+      if (sc?.job) syncJobToUi(sc.job);
+    } catch {
+      clearPolling();
+    }
   };
 
   const handoffToAgent = async (ids?: string[]) => {
@@ -426,7 +536,7 @@ export default function App() {
     showFlash(`已将 ${sc.count} 条对话摘要片段发给当前 Antigravity 模型总结并回写`);
   };
 
-  // Non-blocking inline batch processing with per-row icons & automatic tag persistence
+  // Non-blocking background job trigger + sub-second status polling (zero MCP -32001 timeout!)
   const startInlineTriage = async (ids?: string[], forceLocal = false) => {
     if (!snapshot) return;
     const targetIds = ids?.length
@@ -450,147 +560,32 @@ export default function App() {
 
     setShowLocalPromptBanner(false);
     setAiError(null);
-    cancelTriageRef.current = false;
-
-    const existingSet = new Set(pendingTriageQueueRef.current);
-    const newlyQueued = targetIds.filter((id) => !existingSet.has(id));
-    pendingTriageQueueRef.current.push(...newlyQueued);
-
-    if (newlyQueued.length > 0) {
-      setTriageStates((prev) => {
-        const next = { ...prev };
-        for (const id of newlyQueued) next[id] = 'queued';
-        return next;
-      });
-      setTriageErrors((prev) => {
-        const next = { ...prev };
-        for (const id of newlyQueued) delete next[id];
-        return next;
-      });
-      setTriageStats((prev) => ({
-        running: true,
-        done: prev.running ? prev.done : 0,
-        total: (prev.running ? prev.total : 0) + newlyQueued.length,
-      }));
-    }
-
-    if (triageWorkerActiveRef.current) return;
-    triageWorkerActiveRef.current = true;
 
     try {
-      while (pendingTriageQueueRef.current.length > 0 && !cancelTriageRef.current) {
-        const chunk = pendingTriageQueueRef.current.splice(0, 3);
-        setTriageStates((prev) => {
-          const next = { ...prev };
-          for (const id of chunk) next[id] = 'running';
-          return next;
-        });
-
-        try {
-          let returnedProposals: TriageProposal[] = [];
-          let nextSnap: OrbitSnapshot | undefined;
-          let engineLabel = 'local';
-
-          if (forceLocal) {
-            const localRes = await mcpApp.callServerTool({
-              name: 'app_orbit_local_triage',
-              arguments: { conversationIds: chunk },
-            });
-            const localSc = localRes.structuredContent as { proposals?: TriageProposal[] } | undefined;
-            returnedProposals = localSc?.proposals || [];
-            if (returnedProposals.length > 0) {
-              const batchRes = await mcpApp.callServerTool({
-                name: 'app_orbit_batch_update',
-                arguments: {
-                  updates: returnedProposals.map((p) => ({
-                    conversationId: p.conversationId,
-                    title: p.suggestedTitle,
-                    summary: p.suggestedSummary,
-                    tags: p.suggestedTags,
-                  })),
-                },
-              });
-              const batchSc = batchRes.structuredContent as { snapshot?: OrbitSnapshot } | undefined;
-              nextSnap = batchSc?.snapshot;
-            }
-          } else {
-            const aiRes = await mcpApp.callServerTool({
-              name: 'app_orbit_ai_triage',
-              arguments: { conversationIds: chunk, autoApply: true },
-            });
-            const aiSc = aiRes.structuredContent as {
-              ok?: boolean;
-              error?: string;
-              engineUsed?: string;
-              proposals?: TriageProposal[];
-              snapshot?: OrbitSnapshot;
-            } | undefined;
-            if (!aiSc?.ok) {
-              throw new Error(aiSc?.error || 'AI summarization failed.');
-            }
-            returnedProposals = aiSc.proposals || [];
-            nextSnap = aiSc.snapshot;
-            engineLabel = aiSc.engineUsed || 'ai';
-          }
-
-          if (nextSnap) {
-            applyToolResult({ snapshot: nextSnap });
-          }
-
-          // Stage suggested cross-project moves cleanly without touching annotation live updates
-          if (returnedProposals.length > 0) {
-            setDraftOps((prev) => {
-              let ops = [...prev];
-              for (const p of returnedProposals) {
-                if (!p.suggestedProjectId) continue;
-                const conv = snapshot.conversations.find((x) => x.id === p.conversationId);
-                if (conv && p.suggestedProjectId !== conv.projectId) {
-                  ops = buildStagedMove(
-                    ops,
-                    { ...conv, title: p.suggestedTitle, summary: p.suggestedSummary, tags: p.suggestedTags },
-                    p.suggestedProjectId,
-                  );
-                }
-              }
-              return ops;
-            });
-          }
-
-          setTriageStates((prev) => {
-            const next = { ...prev };
-            for (const id of chunk) next[id] = 'done';
-            return next;
-          });
-          setTriageStats((prev) => ({
-            ...prev,
-            done: prev.done + chunk.length,
-          }));
-          if (pendingTriageQueueRef.current.length === 0) {
-            showFlash(`✨ ${engineLabel} 已完成总结并自动打标`);
-          }
-        } catch (err) {
-          const msg = (err as Error).message || 'AI request failed';
-          setAiError(msg);
-          setTriageStates((prev) => {
-            const next = { ...prev };
-            for (const id of chunk) next[id] = 'error';
-            for (const qid of pendingTriageQueueRef.current) {
-              if (next[qid] === 'queued') delete next[qid];
-            }
-            return next;
-          });
-          setTriageErrors((prev) => {
-            const next = { ...prev };
-            for (const id of chunk) next[id] = msg;
-            return next;
-          });
-          pendingTriageQueueRef.current = [];
-          break;
+      const res = await mcpApp.callServerTool({
+        name: 'app_orbit_triage_start',
+        arguments: { conversationIds: targetIds, mode: forceLocal ? 'local' : 'ai' },
+      });
+      const sc = res.structuredContent as {
+        ok?: boolean;
+        error?: string;
+        job?: TriageJobState | null;
+      } | undefined;
+      if (!sc?.ok) {
+        if (sc?.error === 'NO_AI_ENGINE') {
+          setShowLocalPromptBanner(true);
+        } else {
+          setAiError(sc?.error || 'Failed to start AI summarization.');
         }
+        return;
       }
-    } finally {
-      triageWorkerActiveRef.current = false;
-      setTriageStats((prev) => ({ ...prev, running: false }));
+      if (sc.job) {
+        lastJobUpdatedAtRef.current = 0;
+        syncJobToUi(sc.job);
+        if (sc.job.running) ensurePolling();
+      }
+    } catch (err) {
+      setAiError((err as Error).message || 'Failed to start triage job.');
     }
   };
 

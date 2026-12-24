@@ -94,7 +94,7 @@ export function createOrbitServer(opts?: {
   const orbit = new OrbitService(paths, stateStore);
 
   const server = new McpServer(
-    { name: 'antigravity-orbit', version: '1.0.2' },
+    { name: 'antigravity-orbit', version: '1.0.3' },
     { capabilities: { resources: {}, tools: {} } },
   );
 
@@ -414,6 +414,68 @@ export function createOrbitServer(opts?: {
       const res = orbit.buildAgentHandoffPrompt(args?.conversationIds);
       return {
         content: [{ type: 'text', text: `Prepared ${res.count} transcript excerpt(s).` }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_triage_start',
+    {
+      title: 'Start Background Inline Triage',
+      description: 'Starts or appends to the server-side non-blocking summarization and auto-tagging job.',
+      inputSchema: {
+        conversationIds: z.array(z.string()).optional(),
+        mode: z.enum(['ai', 'local']).optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = orbit.startTriageJob({
+        conversationIds: args?.conversationIds,
+        mode: args?.mode,
+      });
+      return {
+        content: [{ type: 'text', text: res.ok ? 'Started' : res.error || 'Error' }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_triage_status',
+    {
+      title: 'Get Background Triage Job Status',
+      description: 'Fast non-blocking poll returning active/queued/completed IDs and fresh snapshot on changes.',
+      inputSchema: {
+        sinceUpdatedAt: z.number().optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = orbit.getTriageJobStatus(args?.sinceUpdatedAt ?? 0);
+      return {
+        content: [{ type: 'text', text: res.changed ? 'updated' : 'ok' }],
+        structuredContent: { ...res },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_orbit_triage_stop',
+    {
+      title: 'Stop Background Triage Job',
+      description: 'Cancels remaining queued triage items cleanly.',
+      inputSchema: {},
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async () => {
+      const res = orbit.stopTriageJob();
+      return {
+        content: [{ type: 'text', text: 'Stopped' }],
         structuredContent: { ...res },
       };
     },
